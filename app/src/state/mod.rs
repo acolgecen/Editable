@@ -5,6 +5,7 @@
 //! - [`history`] — undo/redo machinery (`record_undoable`, `undo`, `redo`).
 //! - [`stats`] — selection statistics shown in the status bar.
 
+mod clipboard;
 mod history;
 mod stats;
 
@@ -15,21 +16,59 @@ use editable_csv_core::{
 use history::HistoryEntry;
 use std::path::{Path, PathBuf};
 
+pub use clipboard::MAX_COPY_CELLS;
 pub use stats::SelectionMetric;
 
 const BLANK_DOCUMENT_ROWS: usize = 25;
 const BLANK_DOCUMENT_COLUMNS: usize = 10;
-// Hard cap on cells copied to the clipboard at once to protect memory.
-pub const MAX_COPY_CELLS: usize = 1_000_000;
+pub const MAX_VISIBLE_COLUMNS: usize = 1_024;
+
+#[derive(Default)]
+pub(crate) struct GridBounds {
+    pub rows: usize,
+    pub columns: usize,
+}
+
+impl GridBounds {
+    fn contains(&self, cell: Cell) -> bool {
+        cell.row < self.rows && cell.column < self.columns
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ImportSettings {
+    pub(crate) first_row_is_header: bool,
+    pub(crate) skip_rows: usize,
+    pub(crate) delimiter: u8,
+}
+
+impl Default for ImportSettings {
+    fn default() -> Self {
+        Self {
+            first_row_is_header: true,
+            skip_rows: 0,
+            delimiter: b',',
+        }
+    }
+}
+
+impl ImportSettings {
+    fn open_options(self, delimiter: Option<u8>) -> OpenOptions {
+        OpenOptions {
+            first_row_is_header: self.first_row_is_header,
+            skip_rows: self.skip_rows,
+            delimiter,
+        }
+    }
+}
 
 pub struct EditableState {
     pub document: Option<CsvDocument>,
     pub selection: Selection,
-    pub first_row_is_header: bool,
-    pub skip_rows: usize,
-    pub delimiter: u8,
+    import_settings: ImportSettings,
     pub filter_text: String,
     pub last_error: Option<String>,
+    document_revision: u64,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
 }
@@ -39,11 +78,10 @@ impl Default for EditableState {
         Self {
             document: None,
             selection: Selection::default(),
-            first_row_is_header: true,
-            skip_rows: 0,
-            delimiter: b',',
+            import_settings: ImportSettings::default(),
             filter_text: String::new(),
             last_error: None,
+            document_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -54,40 +92,74 @@ impl Default for EditableState {
 #[allow(dead_code)]
 impl EditableState {
     pub fn open_path(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let document = CsvDocument::open(path, self.open_options(None))?;
-        self.delimiter = document.dialect().delimiter;
+        let document = CsvDocument::open(path, self.import_settings.open_options(None))?;
+        self.import_settings.delimiter = document.dialect().delimiter;
         self.document = Some(document);
-        self.selection = Selection::default();
+        self.select_cell(self.header_row_count(), 0);
         self.last_error = None;
         self.clear_history();
         Ok(())
     }
 
-    pub fn reopen_with_options(&mut self) -> Result<()> {
-        let Some(doc) = &self.document else {
-            return self.open_blank();
-        };
-        if let Some(path) = doc.path().map(Path::to_path_buf) {
-            let document = CsvDocument::open(path, self.open_options(Some(self.delimiter)))?;
-            self.document = Some(document);
-        } else {
-            let was_dirty = doc.is_dirty();
-            let bytes = doc.to_csv_bytes_with_delimiter_untrimmed(self.delimiter);
-            let mut document =
-                CsvDocument::from_bytes(bytes, self.open_options(Some(self.delimiter)))?;
-            document.set_dirty(was_dirty);
-            self.document = Some(document);
+    pub(crate) fn import_settings(&self) -> ImportSettings {
+        self.import_settings
+    }
+
+    pub(crate) fn document_revision(&self) -> u64 {
+        self.document_revision
+    }
+
+    pub(crate) fn apply_import_settings(
+        &mut self,
+        settings: ImportSettings,
+    ) -> std::result::Result<bool, String> {
+        if settings == self.import_settings {
+            return Ok(false);
         }
-        self.selection = Selection::default();
+        let Some(doc) = &self.document else {
+            return Ok(false);
+        };
+        let options = settings.open_options(Some(settings.delimiter));
+        let document = if let Some(path) = doc.path() {
+            if doc.is_dirty() {
+                return Err(
+                    "Cancel and save your edits before changing the import settings.".into(),
+                );
+            }
+            CsvDocument::open(path, options).map_err(|err| err.to_string())?
+        } else {
+            let bytes = doc.to_csv_bytes_with_delimiter_untrimmed(settings.delimiter);
+            let mut document =
+                CsvDocument::from_bytes(bytes, options).map_err(|err| err.to_string())?;
+            document.set_dirty(doc.is_dirty());
+            document
+        };
+        self.import_settings = settings;
+        self.document = Some(document);
+        self.select_cell(self.header_row_count(), 0);
+        self.filter_text.clear();
         self.last_error = None;
         self.clear_history();
-        Ok(())
+        Ok(true)
     }
 
     pub fn open_blank(&mut self) -> Result<()> {
-        self.first_row_is_header = false;
-        self.document = Some(self.blank_document()?);
-        self.selection = Selection::default();
+        let settings = ImportSettings {
+            first_row_is_header: false,
+            ..ImportSettings::default()
+        };
+        let document = CsvDocument::from_bytes(
+            blank_csv_bytes(
+                BLANK_DOCUMENT_ROWS,
+                BLANK_DOCUMENT_COLUMNS,
+                settings.delimiter,
+            ),
+            settings.open_options(Some(settings.delimiter)),
+        )?;
+        self.import_settings = settings;
+        self.document = Some(document);
+        self.select_cell(self.header_row_count(), 0);
+        self.filter_text.clear();
         self.last_error = None;
         self.clear_history();
         Ok(())
@@ -96,9 +168,9 @@ impl EditableState {
     pub fn open_sample(&mut self) -> Result<()> {
         let sample = include_bytes!("../../../assets/samples/basic.csv").to_vec();
         let document = CsvDocument::from_bytes(sample, OpenOptions::default())?;
-        self.delimiter = document.dialect().delimiter;
+        self.import_settings.delimiter = document.dialect().delimiter;
         self.document = Some(document);
-        self.selection = Selection::default();
+        self.select_cell(self.header_row_count(), 0);
         self.clear_history();
         Ok(())
     }
@@ -111,33 +183,44 @@ impl EditableState {
             .or_else(|| doc.path().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("Editable.csv"));
         doc.save_to(path)?;
+        let active = self.selection.active_cell();
+        let bounds = self.grid_bounds();
+        if !bounds.contains(active) || !bounds.contains(self.selection.top_left_cell()) {
+            self.select_cell(
+                active.row.min(bounds.rows.saturating_sub(1)),
+                active.column.min(bounds.columns.saturating_sub(1)),
+            );
+        }
         self.clear_history();
         Ok(())
-    }
-
-    fn blank_document(&self) -> Result<CsvDocument> {
-        CsvDocument::from_bytes(
-            blank_csv_bytes(
-                self.skip_rows + BLANK_DOCUMENT_ROWS + usize::from(self.first_row_is_header),
-                BLANK_DOCUMENT_COLUMNS,
-                self.delimiter,
-            ),
-            self.open_options(Some(self.delimiter)),
-        )
-    }
-
-    fn open_options(&self, delimiter: Option<u8>) -> OpenOptions {
-        OpenOptions {
-            first_row_is_header: self.first_row_is_header,
-            skip_rows: self.skip_rows,
-            delimiter,
-        }
     }
 }
 
 /// Read-only views over the document used to render the UI.
 #[allow(dead_code)]
 impl EditableState {
+    pub(crate) fn grid_bounds(&self) -> GridBounds {
+        let Some(doc) = &self.document else {
+            return GridBounds::default();
+        };
+        let rows = doc.row_count();
+        GridBounds {
+            rows: header_row_count(doc)
+                + rows
+                + usize::from(rows != 0 || doc.total_row_count() == 0),
+            columns: (doc.column_count() + 1).min(MAX_VISIBLE_COLUMNS),
+        }
+    }
+
+    pub(crate) fn header_row_count(&self) -> usize {
+        // Grid rows include the header. Document and AppKit body rows count only data.
+        self.document.as_ref().map_or(0, header_row_count)
+    }
+
+    pub(crate) fn grid_value(&self, row: usize, column: usize) -> Option<String> {
+        grid_value(self.document.as_ref()?, row, column)
+    }
+
     pub fn title(&self) -> String {
         self.document
             .as_ref()
@@ -190,6 +273,15 @@ impl EditableState {
             return "Open a CSV file to start editing.".to_string();
         };
         let edited = edit_stats_text(doc.edit_stats(), doc.is_dirty());
+        if self.active_filter_count() > 0 {
+            return format!(
+                "{} of {} rows · {} columns{}",
+                doc.row_count(),
+                doc.total_row_count(),
+                doc.column_count(),
+                edited
+            );
+        }
         format!(
             "{} rows x {} columns{}",
             doc.row_count(),
@@ -198,10 +290,21 @@ impl EditableState {
         )
     }
 
+    pub(crate) fn active_filter_count(&self) -> usize {
+        self.filter_rules().len()
+    }
+
+    pub(crate) fn is_column_filtered(&self, column: usize) -> bool {
+        self.filter_rules().iter().any(|rule| rule.column == column)
+    }
+
     pub fn selection_cell_count(&self) -> Option<usize> {
         let doc = self.document.as_ref()?;
-        let (top, left, bottom, right) =
-            selection_bounds(&self.selection, doc.row_count(), doc.column_count())?;
+        let (top, left, bottom, right) = selection_bounds(
+            &self.selection,
+            doc.row_count() + header_row_count(doc),
+            doc.column_count(),
+        )?;
         Some((bottom - top + 1).saturating_mul(right - left + 1))
     }
 
@@ -215,23 +318,10 @@ impl EditableState {
         spreadsheet_column_name(column)
     }
 
-    pub fn selected_text(&self) -> Option<String> {
+    pub(crate) fn editable_header(&self, column: usize) -> Option<&str> {
         let doc = self.document.as_ref()?;
-        let (top, left, bottom, right) =
-            selection_bounds(&self.selection, doc.row_count(), doc.column_count())?;
-        let mut rows = Vec::new();
-        for row in top..=bottom {
-            let mut values = Vec::new();
-            for column in left..=right {
-                values.push(if self.selection.contains_cell(row, column) {
-                    doc.cell(row, column).unwrap_or_default()
-                } else {
-                    String::new()
-                });
-            }
-            rows.push(values.join("\t"));
-        }
-        Some(rows.join("\n"))
+        (doc.headers().is_some() && column < self.grid_bounds().columns)
+            .then(|| doc.header(column).unwrap_or_default())
     }
 
     pub fn find_matches(&self, query: &str) -> Vec<Cell> {
@@ -276,10 +366,27 @@ impl EditableState {
 impl EditableState {
     pub fn set_cell(&mut self, value: impl Into<String>) -> Result<()> {
         let value = value.into();
+        let active = self.selection.active_cell();
+        if !self.grid_bounds().contains(active) {
+            return Ok(());
+        }
+        let Some(doc) = &self.document else {
+            return Ok(());
+        };
+        let append_column = active.column == doc.column_count();
+        let append_row = active.row.checked_sub(header_row_count(doc)) == Some(doc.row_count());
+        if (append_column || append_row) && value.is_empty() {
+            return Ok(());
+        }
         self.record_undoable(move |state| {
-            let active = state.selection.active_cell();
             if let Some(doc) = &mut state.document {
-                doc.set_cell(active.row, active.column, value)?;
+                if append_column {
+                    doc.insert_column(active.column)?;
+                }
+                if append_row {
+                    doc.insert_row(doc.row_count())?;
+                }
+                set_grid_value(doc, active.row, active.column, value)?;
             }
             Ok(())
         })
@@ -293,6 +400,7 @@ impl EditableState {
                     .top_left_cell()
                     .row
                     .saturating_add(1)
+                    .saturating_sub(header_row_count(doc))
                     .min(doc.row_count());
                 doc.insert_row(row)?;
             }
@@ -319,16 +427,27 @@ impl EditableState {
         self.record_undoable(|state| {
             let selection = state.selection.clone();
             if let Some(doc) = &mut state.document {
-                let Some((top, left, bottom, right)) =
-                    selection_bounds(&selection, doc.row_count(), doc.column_count())
-                else {
+                if let Selection::Cells { cells, .. } = &selection {
+                    let row_count = doc.row_count() + header_row_count(doc);
+                    let column_count = doc.column_count();
+                    for cell in cells {
+                        if cell.row < row_count && cell.column < column_count {
+                            set_grid_value(doc, cell.row, cell.column, String::new())?;
+                        }
+                    }
+                    return Ok(());
+                }
+
+                let Some((top, left, bottom, right)) = selection_bounds(
+                    &selection,
+                    doc.row_count() + header_row_count(doc),
+                    doc.column_count(),
+                ) else {
                     return Ok(());
                 };
                 for row in top..=bottom {
                     for column in left..=right {
-                        if selection.contains_cell(row, column) {
-                            doc.set_cell(row, column, "")?;
-                        }
+                        set_grid_value(doc, row, column, String::new())?;
                     }
                 }
             }
@@ -337,29 +456,32 @@ impl EditableState {
     }
 
     pub fn delete_selection(&mut self) -> Result<()> {
+        if !matches!(
+            self.selection,
+            Selection::Row { .. } | Selection::Column { .. }
+        ) {
+            return self.clear_selection_content();
+        }
         self.record_undoable(|state| {
             if let Some(doc) = &mut state.document {
                 match state.selection.clone() {
                     Selection::Row { anchor, focus } => {
-                        for row in (anchor.min(focus)..=anchor.max(focus)).rev() {
+                        let offset = header_row_count(doc);
+                        let start = anchor.min(focus).saturating_sub(offset);
+                        let end = (anchor.max(focus) + 1)
+                            .saturating_sub(offset)
+                            .min(doc.row_count());
+                        for row in (start..end).rev() {
                             doc.delete_row(row)?;
                         }
                     }
                     Selection::Column { anchor, focus } => {
-                        for column in (anchor.min(focus)..=anchor.max(focus)).rev() {
+                        let end = anchor.max(focus).saturating_add(1).min(doc.column_count());
+                        for column in (anchor.min(focus)..end).rev() {
                             doc.delete_column(column)?;
                         }
                     }
-                    Selection::Cells { .. } | Selection::Cell(_) => {
-                        for cell in state.selection.cells() {
-                            doc.set_cell(cell.row, cell.column, "")?;
-                        }
-                    }
-                    Selection::All => {
-                        for row in (0..doc.row_count()).rev() {
-                            doc.delete_row(row)?;
-                        }
-                    }
+                    _ => unreachable!(),
                 }
             }
             Ok(())
@@ -370,7 +492,9 @@ impl EditableState {
         self.record_undoable(|state| {
             let column = state.selection.active_cell().column;
             if let Some(doc) = &mut state.document {
-                doc.sort_by(vec![SortKey { column, direction }])?;
+                if column < doc.column_count() {
+                    doc.sort_by(vec![SortKey { column, direction }])?;
+                }
             }
             Ok(())
         })
@@ -407,17 +531,30 @@ impl EditableState {
         })
     }
 
+    pub(crate) fn clear_filters(&mut self) -> Result<()> {
+        self.record_undoable(|state| {
+            if let Some(doc) = &mut state.document {
+                doc.set_filter_rules(Vec::new())?;
+            }
+            state.filter_text.clear();
+            Ok(())
+        })
+    }
+
     pub fn move_active_row(&mut self, delta: isize) -> Result<()> {
         self.record_undoable(|state| {
             let active = state.selection.active_cell();
             if let Some(doc) = &mut state.document {
-                let to = active
-                    .row
+                let offset = header_row_count(doc);
+                let Some(row) = active.row.checked_sub(offset) else {
+                    return Ok(());
+                };
+                let to = row
                     .saturating_add_signed(delta)
                     .min(doc.row_count().saturating_sub(1));
-                if to != active.row {
-                    doc.reorder_row(active.row, to)?;
-                    state.select_cell(to, active.column);
+                if row < doc.row_count() && to != row {
+                    doc.reorder_row(row, to)?;
+                    state.select_cell(to + offset, active.column);
                 }
             }
             Ok(())
@@ -432,7 +569,7 @@ impl EditableState {
                     .column
                     .saturating_add_signed(delta)
                     .min(doc.column_count().saturating_sub(1));
-                if to != active.column {
+                if active.column < doc.column_count() && to != active.column {
                     doc.reorder_column(active.column, to)?;
                     state.select_cell(active.row, to);
                 }
@@ -455,15 +592,16 @@ impl EditableState {
 #[allow(dead_code)]
 impl EditableState {
     pub fn move_selection(&mut self, rows: isize, columns: isize, extending: bool) {
-        let Some(doc) = &self.document else {
-            return;
-        };
+        let GridBounds {
+            rows: row_limit,
+            columns: column_limit,
+        } = self.grid_bounds();
         if extending {
             self.selection
-                .extend_by(rows, columns, doc.row_count(), doc.column_count());
+                .extend_by(rows, columns, row_limit, column_limit);
         } else {
             self.selection
-                .move_by(rows, columns, doc.row_count(), doc.column_count());
+                .move_by(rows, columns, row_limit, column_limit);
         }
     }
 
@@ -538,6 +676,26 @@ fn blank_csv_bytes(records: usize, columns: usize, delimiter: u8) -> Vec<u8> {
         .into_bytes()
 }
 
+fn header_row_count(doc: &CsvDocument) -> usize {
+    usize::from(doc.headers().is_some())
+}
+
+fn grid_value(doc: &CsvDocument, row: usize, column: usize) -> Option<String> {
+    if let Some(row) = row.checked_sub(header_row_count(doc)) {
+        doc.cell(row, column)
+    } else {
+        (column < doc.column_count()).then(|| doc.header(column).unwrap_or_default().to_owned())
+    }
+}
+
+fn set_grid_value(doc: &mut CsvDocument, row: usize, column: usize, value: String) -> Result<()> {
+    if let Some(row) = row.checked_sub(header_row_count(doc)) {
+        doc.set_cell(row, column, value)
+    } else {
+        doc.set_header(column, value)
+    }
+}
+
 /// The inclusive `(top, left, bottom, right)` bounding box of `selection`,
 /// clamped to the document, or `None` when the document is empty.
 fn selection_bounds(
@@ -572,25 +730,31 @@ fn selection_bounds(
         }
         Selection::Cell(rect) => {
             let (top, left, bottom, right) = rect.bounds();
-            Some((
-                top.min(row_count - 1),
-                left.min(column_count - 1),
+            (top < row_count && left < column_count).then_some((
+                top,
+                left,
                 bottom.min(row_count - 1),
                 right.min(column_count - 1),
             ))
         }
-        Selection::Row { anchor, focus } => Some((
-            (*anchor).min(*focus).min(row_count - 1),
-            0,
-            (*anchor).max(*focus).min(row_count - 1),
-            column_count - 1,
-        )),
-        Selection::Column { anchor, focus } => Some((
-            0,
-            (*anchor).min(*focus).min(column_count - 1),
-            row_count - 1,
-            (*anchor).max(*focus).min(column_count - 1),
-        )),
+        Selection::Row { anchor, focus } => {
+            let top = (*anchor).min(*focus);
+            (top < row_count).then_some((
+                top,
+                0,
+                (*anchor).max(*focus).min(row_count - 1),
+                column_count - 1,
+            ))
+        }
+        Selection::Column { anchor, focus } => {
+            let left = (*anchor).min(*focus);
+            (left < column_count).then_some((
+                0,
+                left,
+                row_count - 1,
+                (*anchor).max(*focus).min(column_count - 1),
+            ))
+        }
         Selection::All => Some((0, 0, row_count - 1, column_count - 1)),
     }
 }
@@ -703,6 +867,7 @@ mod tests {
             )
             .unwrap(),
         );
+        state.select_cell(1, 0);
         state
     }
 
@@ -716,11 +881,15 @@ mod tests {
 
         let mut state = EditableState::default();
         state.open_path(&path).unwrap();
-        assert_eq!(state.delimiter, b';');
+        assert_eq!(
+            state.selection,
+            Selection::single_cell(Cell { row: 1, column: 0 })
+        );
+        assert_eq!(state.import_settings().delimiter, b';');
         assert_eq!(state.document.as_ref().unwrap().column_count(), 2);
         assert_eq!(state.document.as_ref().unwrap().cell(0, 1).unwrap(), "1,23");
 
-        state.select_cell(0, 0);
+        state.select_cell(1, 0);
         state.set_cell("Augusta").unwrap();
         state.save(None).unwrap();
         assert_eq!(
@@ -730,7 +899,7 @@ mod tests {
 
         let mut reopened = EditableState::default();
         reopened.open_path(&path).unwrap();
-        assert_eq!(reopened.delimiter, b';');
+        assert_eq!(reopened.import_settings().delimiter, b';');
         assert_eq!(
             reopened.document.as_ref().unwrap().cell(0, 0).unwrap(),
             "Augusta"
@@ -746,7 +915,7 @@ mod tests {
     #[test]
     fn undo_and_redo_cell_edit() {
         let mut state = state_with_sample();
-        state.select_cell(0, 0);
+        state.select_cell(1, 0);
 
         state.set_cell("Augusta").unwrap();
         assert_eq!(
@@ -770,7 +939,7 @@ mod tests {
     #[test]
     fn undo_history_is_capped_at_ten_entries() {
         let mut state = state_with_sample();
-        state.select_cell(0, 0);
+        state.select_cell(1, 0);
 
         for idx in 0..12 {
             state.set_cell(format!("name-{idx}")).unwrap();
@@ -791,7 +960,7 @@ mod tests {
     #[test]
     fn new_edit_after_undo_clears_redo() {
         let mut state = state_with_sample();
-        state.select_cell(0, 0);
+        state.select_cell(1, 0);
 
         state.set_cell("first").unwrap();
         state.set_cell("second").unwrap();
@@ -812,24 +981,162 @@ mod tests {
         state.open_blank().unwrap();
 
         let doc = state.document.as_ref().unwrap();
-        assert!(!state.first_row_is_header);
+        assert!(!state.import_settings().first_row_is_header);
         assert_eq!(state.title(), "Untitled.csv");
+        assert_eq!(
+            state.selection,
+            Selection::single_cell(Cell { row: 0, column: 0 })
+        );
         assert_eq!(doc.row_count(), BLANK_DOCUMENT_ROWS);
         assert_eq!(doc.column_count(), BLANK_DOCUMENT_COLUMNS);
         assert_eq!(doc.cell(0, 0).unwrap(), "");
     }
 
     #[test]
-    fn blank_document_preserves_editable_size_with_skipped_rows() {
+    fn typing_at_an_existing_tables_edge_adds_a_row_and_column_in_one_edit() {
+        let mut state = state_with_sample();
+        state.select_cell(3, 1);
+        state.move_selection(1, 0, false);
+        state.move_selection(0, 1, false);
+        assert_eq!(state.selection.active_cell(), Cell { row: 4, column: 2 });
+
+        state.set_cell("").unwrap();
+        assert!(!state.document.as_ref().unwrap().is_dirty());
+        assert!(!state.can_undo());
+
+        state.set_cell("new").unwrap();
+        let doc = state.document.as_ref().unwrap();
+        assert_eq!((doc.row_count(), doc.column_count()), (4, 3));
+        assert_eq!(doc.cell(3, 2).as_deref(), Some("new"));
+        assert_eq!(doc.cell(2, 1).as_deref(), Some("41"));
+        assert!(state.undo());
+        let doc = state.document.as_ref().unwrap();
+        assert_eq!((doc.row_count(), doc.column_count()), (3, 2));
+        assert!(!doc.is_dirty());
+        assert!(!state.can_undo());
+        assert!(state.redo());
+        assert_eq!(
+            state.document.as_ref().unwrap().cell(3, 2).as_deref(),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn virtual_cells_do_not_copy_clear_or_delete_adjacent_data() {
+        let mut state = state_with_sample();
+        state.select_cell(3, 1);
+        state.move_selection(0, 1, false);
+        assert!(state.clipboard_text().is_none());
+        state.clear_selection_content().unwrap();
+        state.delete_selection().unwrap();
+
+        state.select_row(4);
+        assert!(state.clipboard_text().is_none());
+        assert!(state.selection_stats().is_empty());
+        state.delete_selection().unwrap();
+
+        state.select_column(2);
+        assert!(state.clipboard_text().is_none());
+        assert!(state.selection_stats().is_empty());
+        state.delete_selection().unwrap();
+
+        let doc = state.document.as_ref().unwrap();
+        assert_eq!((doc.row_count(), doc.column_count()), (3, 2));
+        assert_eq!(doc.cell(2, 1).as_deref(), Some("41"));
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn blank_document_can_grow_past_its_initial_grid() {
+        let mut state = EditableState::default();
+        state.open_blank().unwrap();
+        state.move_selection(25, 10, false);
+        state.set_cell("first value").unwrap();
+        state.move_selection(1, 0, false);
+        state.set_cell("next row").unwrap();
+
+        let doc = state.document.as_ref().unwrap();
+        assert_eq!(doc.cell(25, 10).as_deref(), Some("first value"));
+        assert_eq!(doc.cell(26, 10).as_deref(), Some("next row"));
+    }
+
+    #[test]
+    fn blank_document_starts_fresh_after_opening_with_skipped_rows() {
         let mut state = EditableState {
-            skip_rows: 5,
+            import_settings: ImportSettings {
+                skip_rows: usize::MAX,
+                ..ImportSettings::default()
+            },
             ..EditableState::default()
         };
         state.open_blank().unwrap();
 
         let doc = state.document.as_ref().unwrap();
+        assert_eq!(state.import_settings().skip_rows, 0);
         assert_eq!(doc.row_count(), BLANK_DOCUMENT_ROWS);
         assert_eq!(doc.column_count(), BLANK_DOCUMENT_COLUMNS);
+    }
+
+    #[test]
+    fn unchanged_formatting_preserves_disk_backed_edits_selection_and_history() {
+        let mut state = EditableState::default();
+        state
+            .open_path(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/samples/basic.csv"
+            ))
+            .unwrap();
+        state.filter_active_column_contains("Visi".into()).unwrap();
+        state.select_cell(1, 1);
+        state.set_cell("kept").unwrap();
+        let selection = state.selection.clone();
+
+        assert!(!state
+            .apply_import_settings(state.import_settings())
+            .unwrap());
+
+        let doc = state.document.as_ref().unwrap();
+        assert!(doc.is_dirty());
+        assert_eq!(doc.cell(0, 1).as_deref(), Some("kept"));
+        assert_eq!(doc.filter_rules().len(), 1);
+        assert_eq!(state.selection, selection);
+        assert!(state.undo());
+        assert_eq!(
+            state.document.as_ref().unwrap().cell(0, 1).as_deref(),
+            Some("Apple II")
+        );
+    }
+
+    #[test]
+    fn changed_formatting_waits_for_disk_backed_edits_to_be_saved() {
+        let mut state = EditableState::default();
+        state
+            .open_path(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/samples/basic.csv"
+            ))
+            .unwrap();
+        state.set_cell("kept").unwrap();
+        let current = state.import_settings();
+        let draft = ImportSettings {
+            first_row_is_header: false,
+            ..current
+        };
+
+        let error = state.apply_import_settings(draft).unwrap_err();
+
+        assert!(error.contains("save your edits"));
+        assert_eq!(state.import_settings(), current);
+        let doc = state.document.as_ref().unwrap();
+        assert!(doc.is_dirty());
+        assert_eq!(doc.header(0), Some("name"));
+        assert_eq!(doc.cell(0, 0).as_deref(), Some("kept"));
+        assert!(state.undo());
+
+        assert!(state.apply_import_settings(draft).unwrap());
+        let doc = state.document.as_ref().unwrap();
+        assert_eq!(doc.header(0), None);
+        assert_eq!(doc.cell(0, 0).as_deref(), Some("name"));
     }
 
     #[test]
@@ -839,16 +1146,24 @@ mod tests {
         state.select_cell(0, 0);
         state.set_cell("kept").unwrap();
 
-        state.first_row_is_header = true;
-        state.reopen_with_options().unwrap();
+        state
+            .apply_import_settings(ImportSettings {
+                first_row_is_header: true,
+                ..state.import_settings()
+            })
+            .unwrap();
 
         let doc = state.document.as_ref().unwrap();
         assert!(doc.is_dirty());
         assert_eq!(doc.header(0), Some("kept"));
         assert_eq!(doc.cell(0, 0).unwrap(), "");
 
-        state.first_row_is_header = false;
-        state.reopen_with_options().unwrap();
+        state
+            .apply_import_settings(ImportSettings {
+                first_row_is_header: false,
+                ..state.import_settings()
+            })
+            .unwrap();
 
         let doc = state.document.as_ref().unwrap();
         assert!(doc.is_dirty());
@@ -858,7 +1173,7 @@ mod tests {
     #[test]
     fn status_text_only_shows_nonzero_edit_counts() {
         let mut state = state_with_sample();
-        state.select_cell(0, 0);
+        state.select_cell(1, 0);
         state.set_cell("Augusta").unwrap();
 
         assert_eq!(state.status_text(), "3 rows x 2 columns - edited: 1 cell");
@@ -871,8 +1186,8 @@ mod tests {
             CsvDocument::from_bytes(b"a,b,c\n1,2,\n3,4,5\n".to_vec(), OpenOptions::default())
                 .unwrap(),
         );
-        state.selection = Selection::single_cell(Cell { row: 0, column: 0 });
-        state.selection.select_rect_to(Cell { row: 1, column: 2 });
+        state.selection = Selection::single_cell(Cell { row: 1, column: 0 });
+        state.selection.select_rect_to(Cell { row: 2, column: 2 });
 
         assert_eq!(
             state
@@ -899,8 +1214,8 @@ mod tests {
     #[test]
     fn mixed_selection_stats_use_blank_counts() {
         let mut state = state_with_sample();
-        state.selection = Selection::single_cell(Cell { row: 0, column: 0 });
-        state.selection.select_rect_to(Cell { row: 1, column: 1 });
+        state.selection = Selection::single_cell(Cell { row: 1, column: 0 });
+        state.selection.select_rect_to(Cell { row: 2, column: 1 });
 
         assert_eq!(
             state
@@ -917,10 +1232,10 @@ mod tests {
     #[test]
     fn selected_text_is_tabular_text_from_selection_bounds() {
         let mut state = state_with_sample();
-        state.selection = Selection::single_cell(Cell { row: 0, column: 0 });
-        state.selection.select_rect_to(Cell { row: 1, column: 1 });
+        state.selection = Selection::single_cell(Cell { row: 1, column: 0 });
+        state.selection.select_rect_to(Cell { row: 2, column: 1 });
 
-        assert_eq!(state.selected_text().unwrap(), "Ada\t36\nGrace\t85");
+        assert_eq!(state.clipboard_text().unwrap().0, "Ada\t36\nGrace\t85");
     }
 
     #[test]
@@ -942,7 +1257,7 @@ mod tests {
     #[test]
     fn insert_column_uses_top_left_selected_cell() {
         let mut state = state_with_sample();
-        state.select_cell_range_from(Cell { row: 2, column: 1 }, 1, 0);
+        state.select_cell_range_from(Cell { row: 3, column: 1 }, 2, 0);
 
         state.insert_column().unwrap();
 
@@ -956,7 +1271,7 @@ mod tests {
     #[test]
     fn insert_row_uses_top_left_selected_cell() {
         let mut state = state_with_sample();
-        state.select_cell_range_from(Cell { row: 2, column: 1 }, 1, 0);
+        state.select_cell_range_from(Cell { row: 3, column: 1 }, 2, 0);
 
         state.insert_row().unwrap();
 
@@ -982,5 +1297,64 @@ mod tests {
         );
         assert_eq!(state.find_matches("85"), vec![Cell { row: 1, column: 1 }]);
         assert!(state.find_matches("").is_empty());
+    }
+
+    #[test]
+    fn header_edit_is_undoable_and_saves_in_column_order() {
+        let path =
+            std::env::temp_dir().join(format!("editable-headers-{}.csv", std::process::id()));
+        std::fs::write(&path, "name,amount\nAda,1").unwrap();
+        let mut state = EditableState::default();
+        state.open_path(&path).unwrap();
+
+        state.reorder_column(0, 1).unwrap();
+        state.select_cell(0, 1);
+        state.set_cell("Last, First").unwrap();
+        assert_eq!(state.editable_header(1), Some("Last, First"));
+        assert!(state.undo());
+        assert_eq!(state.editable_header(1), Some("name"));
+        assert!(state.redo());
+        state.save(None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "amount,\"Last, First\"\n1,Ada"
+        );
+        assert_eq!(state.editable_header(1), Some("Last, First"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn header_and_body_use_the_same_range_and_clipboard_operations() {
+        let mut state = state_with_sample();
+        state.move_selection(-1, 0, false);
+        state.move_selection(1, 1, true);
+        assert_eq!(state.clipboard_text().unwrap().0, "name\tage\nAda\t36");
+
+        state.clear_selection_content().unwrap();
+        assert_eq!(state.grid_value(0, 0).as_deref(), Some(""));
+        assert_eq!(state.grid_value(1, 1).as_deref(), Some(""));
+        assert_eq!(state.grid_value(2, 1).as_deref(), Some("85"));
+        assert!(state.undo());
+
+        state
+            .paste_text("person\tyears\nAugusta\t37", true)
+            .unwrap();
+        assert_eq!(state.grid_value(0, 0).as_deref(), Some("person"));
+        assert_eq!(state.grid_value(0, 1).as_deref(), Some("years"));
+        assert_eq!(state.grid_value(1, 0).as_deref(), Some("Augusta"));
+        assert_eq!(state.grid_value(1, 1).as_deref(), Some("37"));
+        assert_eq!(state.grid_value(2, 1).as_deref(), Some("85"));
+    }
+
+    #[test]
+    fn typing_in_the_blank_header_adds_only_a_column() {
+        let mut state = state_with_sample();
+        state.select_cell(0, 2);
+        state.set_cell("City").unwrap();
+        let doc = state.document.as_ref().unwrap();
+        assert_eq!((doc.row_count(), doc.column_count()), (3, 3));
+        assert_eq!(doc.header(2), Some("City"));
+        assert!(state.undo());
+        assert_eq!(state.document.as_ref().unwrap().column_count(), 2);
     }
 }

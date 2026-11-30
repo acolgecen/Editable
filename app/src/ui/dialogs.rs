@@ -5,9 +5,13 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
     NSAlertThirdButtonReturn, NSApplication, NSApplicationLaunchIsDefaultLaunchKey,
     NSEventModifierFlags, NSImage, NSImageNameApplicationIcon, NSMenu, NSModalResponseOK,
-    NSOpenPanel, NSSavePanel, NSWindow,
+    NSOpenPanel, NSPopover, NSPopoverBehavior, NSSavePanel, NSTextField, NSView, NSViewController,
+    NSWindow,
 };
-use objc2_foundation::{MainThreadMarker, NSArray, NSNotification, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSNotification, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
+    NSTimer,
+};
 use std::env;
 use std::path::PathBuf;
 use std::ptr;
@@ -40,9 +44,13 @@ impl Delegate {
     pub(crate) fn open_window_for_path(&self, path: PathBuf) -> bool {
         let mtm = self.mtm();
         let delegate = Delegate::new(mtm);
-        let result = delegate.ivars().state.borrow_mut().open_path(path);
-        if result.is_err() {
-            delegate.handle_result(result);
+        let result = delegate.ivars().state.borrow_mut().open_path(&path);
+        if let Err(error) = result {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            self.show_file_error(&format!("Couldn't open “{name}”"), &error);
             return false;
         }
         delegate.show_window(mtm);
@@ -54,6 +62,8 @@ impl Delegate {
         if self.is_saving() {
             return false;
         }
+        self.dismiss_save_confirmation();
+        self.finish_header_edit();
         if let Some(window) = self.ivars().window.get() {
             unsafe { window.endEditingFor(None) };
         }
@@ -76,9 +86,84 @@ impl Delegate {
         let result = self.ivars().state.borrow_mut().save(target);
         let ok = result.is_ok();
         self.set_saving(false);
+        if let Err(error) = &result {
+            let name = self.ivars().state.borrow().title();
+            self.show_file_error(&format!("Couldn't save “{name}”"), error);
+        }
         self.handle_result(result);
+        if ok {
+            self.rebase_column_widths();
+            self.rebuild_columns();
+        }
         self.refresh_table();
+        if ok {
+            self.show_save_confirmation();
+        }
         ok
+    }
+
+    fn show_save_confirmation(&self) {
+        let Some(content) = self
+            .ivars()
+            .window
+            .get()
+            .and_then(|window| window.contentView())
+        else {
+            return;
+        };
+        let mtm = self.mtm();
+        let label =
+            NSTextField::labelWithString(&NSString::from_str("Changes saved to the file."), mtm);
+        label.sizeToFit();
+        label.setFrameOrigin(NSPoint::new(12.0, 8.0));
+        let label_size = label.frame().size;
+        let size = NSSize::new(label_size.width + 24.0, label_size.height + 16.0);
+        let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
+        view.addSubview(&label);
+
+        let controller = NSViewController::new(mtm);
+        controller.setView(&view);
+        let popover = NSPopover::new(mtm);
+        popover.setContentViewController(Some(&controller));
+        popover.setContentSize(size);
+        popover.setBehavior(NSPopoverBehavior::Semitransient);
+        let bounds = content.bounds();
+        let anchor = NSRect::new(
+            NSPoint::new(
+                bounds.origin.x + bounds.size.width - 56.0,
+                bounds.size.height - 2.0,
+            ),
+            NSSize::new(40.0, 2.0),
+        );
+        popover.showRelativeToRect_ofView_preferredEdge(anchor, &content, NSRectEdge::MinY);
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                2.5,
+                any_ref(self),
+                sel!(dismissSaveConfirmation:),
+                None,
+                false,
+            )
+        };
+        self.ivars()
+            .save_confirmation
+            .replace(Some((popover, timer)));
+    }
+
+    pub(crate) fn dismiss_save_confirmation(&self) {
+        if let Some((popover, timer)) = self.ivars().save_confirmation.take() {
+            timer.invalidate();
+            popover.close();
+        }
+    }
+
+    pub(crate) fn show_file_error(&self, message: &str, error: &editable_csv_core::CsvError) {
+        let alert = NSAlert::new(self.mtm());
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&NSString::from_str(message));
+        alert.setInformativeText(&NSString::from_str(&error.to_string()));
+        alert.addButtonWithTitle(&NSString::from_str("OK"));
+        alert.runModal();
     }
 
     pub(crate) fn install_main_menu(&self, app: &NSApplication) {
@@ -187,6 +272,14 @@ impl Delegate {
             mtm,
         ));
         edit_menu.addItem(&menu_item(
+            "Edit Header…",
+            delegate_target,
+            Some(sel!(menuEditHeader:)),
+            "e",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+            mtm,
+        ));
+        edit_menu.addItem(&menu_item(
             "Copy",
             delegate_target,
             Some(sel!(menuCopySelection:)),
@@ -195,11 +288,44 @@ impl Delegate {
             mtm,
         ));
         edit_menu.addItem(&menu_item(
+            "Paste",
+            delegate_target,
+            Some(sel!(menuPasteSelection:)),
+            "v",
+            NSEventModifierFlags::Command,
+            mtm,
+        ));
+        edit_menu.addItem(&menu_item(
+            "Select All",
+            delegate_target,
+            Some(sel!(menuSelectAll:)),
+            "a",
+            NSEventModifierFlags::Command,
+            mtm,
+        ));
+        add_separator(&edit_menu, mtm);
+        edit_menu.addItem(&menu_item(
             "Find",
             delegate_target,
             Some(sel!(menuFind:)),
             "f",
             NSEventModifierFlags::Command,
+            mtm,
+        ));
+        edit_menu.addItem(&menu_item(
+            "Find Next",
+            delegate_target,
+            Some(sel!(menuFindNext:)),
+            "g",
+            NSEventModifierFlags::Command,
+            mtm,
+        ));
+        edit_menu.addItem(&menu_item(
+            "Find Previous",
+            delegate_target,
+            Some(sel!(menuFindPrevious:)),
+            "g",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
             mtm,
         ));
         edit_menu.addItem(&menu_item(

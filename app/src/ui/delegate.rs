@@ -3,17 +3,18 @@ use crate::selection::Cell;
 use editable_csv_core::{FilterOperator, FilterRule, SortDirection, SortKey};
 use objc2::ffi::{NSInteger, NSUInteger};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSApplicationTerminateReply, NSButton, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSModalResponseCancel, NSModalResponseOK, NSPopUpButton,
-    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTextField,
-    NSTextFieldCell, NSTextFieldDelegate, NSWindow, NSWindowDelegate,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSButton, NSCell, NSControl, NSControlTextEditingDelegate,
+    NSEventModifierFlags, NSMenuItem, NSMenuItemValidation, NSModalResponseCancel,
+    NSModalResponseOK, NSPopUpButton, NSSearchFieldDelegate, NSTableColumn, NSTableView,
+    NSTableViewDataSource, NSTableViewDelegate, NSTextField, NSTextFieldCell, NSTextFieldDelegate,
+    NSTextView, NSToolbarItem, NSToolbarItemValidation, NSWindow, NSWindowDelegate,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRectPointer, NSString,
 };
 use std::path::PathBuf;
 use std::ptr;
@@ -34,9 +35,8 @@ define_class!(
     // SAFETY: NSObjectProtocol has no additional safety requirements.
     unsafe impl NSObjectProtocol for Delegate {}
 
-    // SAFETY: The text-editing delegate drives the Find field's live search as
-    // the user types. Arrow keys are left to the field editor so they move the
-    // caret within the cell being edited.
+    // SAFETY: The text-editing delegate uses AppKit's control notification and
+    // command signatures for the Find field and inline header editor.
     unsafe impl NSControlTextEditingDelegate for Delegate {
         #[unsafe(method(controlTextDidChange:))]
         fn control_text_did_change(&self, notification: &NSNotification) {
@@ -50,9 +50,83 @@ define_class!(
                 self.update_find_query_from_field(&field);
             }
         }
+
+        #[unsafe(method(controlTextDidEndEditing:))]
+        fn control_text_did_end_editing(&self, notification: &NSNotification) {
+            if let Some(field) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSTextField>().ok())
+            {
+                self.header_edit_did_end(&field);
+            }
+        }
+
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        unsafe fn control_text_view_command(
+            &self,
+            control: &NSControl,
+            text_view: &NSTextView,
+            command: Sel,
+        ) -> bool {
+            control.downcast_ref::<NSTextField>().is_some_and(|field| {
+                self.header_editor_command(field, text_view, command)
+                    || (self.find_field_matches(field)
+                        && command == sel!(cancelOperation:)
+                        && self.dismiss_find_bar())
+            })
+        }
     }
 
     unsafe impl NSTextFieldDelegate for Delegate {}
+    unsafe impl NSSearchFieldDelegate for Delegate {}
+
+    unsafe impl NSToolbarItemValidation for Delegate {
+        #[allow(non_snake_case)]
+        #[unsafe(method(validateToolbarItem:))]
+        fn validateToolbarItem(&self, item: &NSToolbarItem) -> bool {
+            self.toolbar_item_is_enabled(item)
+        }
+    }
+
+    unsafe impl NSMenuItemValidation for Delegate {
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let action = item.action();
+            if action == Some(sel!(menuUndoChange:)) || action == Some(sel!(menuRedoChange:)) {
+                if self.text_view_is_first_responder() {
+                    true
+                } else {
+                    let mut enabled = false;
+                    self.with_active_window_delegate(|delegate| {
+                        let state = delegate.ivars().state.borrow();
+                        enabled = if action == Some(sel!(menuUndoChange:)) {
+                            state.can_undo()
+                        } else {
+                            state.can_redo()
+                        };
+                    });
+                    enabled
+                }
+            } else if action == Some(sel!(menuEditHeader:)) {
+                let mut enabled = false;
+                self.with_active_window_delegate(|delegate| {
+                    let state = delegate.ivars().state.borrow();
+                    enabled = !delegate.is_saving()
+                        && state.editable_header(state.selection.active_cell().column).is_some();
+                });
+                enabled
+            } else if action == Some(sel!(menuDeleteSelection:)) {
+                let mut enabled = false;
+                self.with_active_window_delegate(|delegate| {
+                    item.setTitle(&NSString::from_str(delegate.delete_selection_title()));
+                    enabled = delegate.ivars().state.borrow().document.is_some();
+                });
+                enabled
+            } else {
+                true
+            }
+        }
+    }
 
     // SAFETY: NSApplicationDelegate method signatures match AppKit.
     unsafe impl NSApplicationDelegate for Delegate {
@@ -71,13 +145,18 @@ define_class!(
             self.install_main_menu(&app);
 
             if let Some(path) = launch_path_arg() {
-                {
+                let result = {
                     let mut state = self.ivars().state.borrow_mut();
                     if state.document.is_some() {
-                        state.last_error = None;
-                    } else if let Err(err) = state.open_path(path) {
-                        state.last_error = Some(err.to_string());
+                        Ok(())
+                    } else {
+                        state.open_path(&path)
                     }
+                };
+                if let Err(error) = result {
+                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                    self.show_file_error(&format!("Couldn't open “{name}”"), &error);
+                    return;
                 }
                 self.show_window(mtm);
             } else if launch_is_default_launch(notification) {
@@ -95,6 +174,7 @@ define_class!(
             &self,
             _sender: &NSApplication,
         ) -> NSApplicationTerminateReply {
+            self.finish_header_edit();
             if window_delegate_is_visible(self)
                 && self
                     .ivars()
@@ -122,6 +202,7 @@ define_class!(
                 if !window_delegate_is_visible(delegate) {
                     continue;
                 }
+                delegate.finish_header_edit();
                 if delegate
                     .ivars()
                     .state
@@ -172,13 +253,8 @@ define_class!(
     unsafe impl NSTableViewDataSource for Delegate {
         #[unsafe(method(numberOfRowsInTableView:))]
         fn number_of_rows(&self, _table_view: &NSTableView) -> NSInteger {
-            self.ivars()
-                .state
-                .borrow()
-                .document
-                .as_ref()
-                .map(|doc| doc.row_count() as NSInteger)
-                .unwrap_or(0)
+            let state = self.ivars().state.borrow();
+            (state.grid_bounds().rows - state.header_row_count()) as NSInteger
         }
 
         #[unsafe(method(tableView:objectValueForTableColumn:row:))]
@@ -212,7 +288,7 @@ define_class!(
         #[unsafe(method(tableView:setObjectValue:forTableColumn:row:))]
         unsafe fn set_object_value(
             &self,
-            table_view: &NSTableView,
+            _table_view: &NSTableView,
             object: Option<&AnyObject>,
             table_column: Option<&NSTableColumn>,
             row: NSInteger,
@@ -229,14 +305,22 @@ define_class!(
                 .and_then(|object| object.downcast_ref::<NSString>())
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            let result = {
+            let (result, columns_changed) = {
                 let mut state = self.ivars().state.borrow_mut();
-                state.select_cell(row.max(0) as usize, column);
-                state.set_cell(value)
+                let columns = state.document.as_ref().map(|doc| doc.column_count());
+                let grid_row = row.max(0) as usize + state.header_row_count();
+                state.select_cell(grid_row, column);
+                let result = state.set_cell(value);
+                (
+                    result,
+                    columns != state.document.as_ref().map(|doc| doc.column_count()),
+                )
             };
             self.handle_result(result);
-            table_view.reloadData();
-            self.update_status();
+            if columns_changed {
+                self.rebuild_columns();
+            }
+            self.refresh_table();
         }
     }
 
@@ -250,9 +334,43 @@ define_class!(
         #[unsafe(method(tableView:didClickTableColumn:))]
         fn table_column_clicked(&self, _table_view: &NSTableView, table_column: &NSTableColumn) {
             if let Some(VisibleColumn::Data(column)) = visible_column_from_table_column(table_column) {
-                self.ivars().state.borrow_mut().select_column(column);
+                let modifiers = NSApplication::sharedApplication(self.mtm())
+                    .currentEvent()
+                    .map_or(NSEventModifierFlags::empty(), |event| event.modifierFlags());
+                if !modifiers.contains(NSEventModifierFlags::Option)
+                    && self.ivars().state.borrow().editable_header(column).is_some()
+                {
+                    self.select_pointer_cell(Cell { row: 0, column }, modifiers);
+                    self.table_mouse_up();
+                } else {
+                    self.ivars().state.borrow_mut().select_column(column);
+                }
                 self.refresh_table();
             }
+        }
+
+        #[unsafe(method_id(tableView:toolTipForCell:rect:tableColumn:row:mouseLocation:))]
+        unsafe fn table_tooltip(
+            &self,
+            _table_view: &NSTableView,
+            _cell: &NSCell,
+            _rect: NSRectPointer,
+            table_column: Option<&NSTableColumn>,
+            row: NSInteger,
+            _mouse_location: NSPoint,
+        ) -> Retained<NSString> {
+            let value = match table_column.and_then(visible_column_from_table_column) {
+                Some(VisibleColumn::Data(column)) => self
+                    .ivars()
+                    .state
+                    .borrow()
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.cell(row.max(0) as usize, column))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            NSString::from_str(&value)
         }
 
         #[unsafe(method(tableViewColumnDidMove:))]
@@ -274,6 +392,11 @@ define_class!(
             if column_index == 0 || new_column_index == 0 {
                 return false.into();
             }
+            let columns = self.ivars().column_ids.borrow().len();
+            if column_index as usize > columns || new_column_index as usize > columns {
+                return false.into();
+            }
+            self.capture_column_widths();
             let result = self
                 .ivars()
                 .state
@@ -313,22 +436,6 @@ define_class!(
             };
             let row = row.max(0) as usize;
             let visible_column = table_column.and_then(visible_column_from_table_column);
-            let selected = match visible_column {
-                Some(VisibleColumn::RowNumber) => self.ivars().state.borrow().selection.contains_row(row),
-                Some(VisibleColumn::Data(column)) => {
-                    self.ivars().state.borrow().selection.contains_cell(row, column)
-                }
-                None => false,
-            };
-
-            let active = match visible_column {
-                Some(VisibleColumn::Data(column)) => {
-                    self.ivars().state.borrow().selection.active_cell()
-                        == Cell { row, column }
-                }
-                _ => false,
-            };
-
             let (find_match, find_active) = match visible_column {
                 Some(VisibleColumn::Data(column)) => self.find_cell_state(Cell { row, column }),
                 _ => (false, false),
@@ -337,8 +444,6 @@ define_class!(
             apply_table_cell_style(
                 text_cell,
                 visible_column,
-                selected,
-                active,
                 find_match,
                 find_active,
             );
@@ -348,6 +453,7 @@ define_class!(
     unsafe impl NSWindowDelegate for Delegate {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, _sender: &NSWindow) -> Bool {
+            self.finish_header_edit();
             if !self
                 .ivars()
                 .state
@@ -368,26 +474,16 @@ define_class!(
         }
 
         #[unsafe(method(windowWillClose:))]
-        fn window_will_close(&self, notification: &NSNotification) {
-            if notification
-                .object()
-                .and_then(|object| object.downcast::<NSWindow>().ok())
-                .is_some_and(|window| self.find_window_matches(&window))
-            {
-                self.clear_find_matches();
-                self.ivars().find_panel.replace(None);
-                return;
-            }
+        fn window_will_close(&self, _notification: &NSNotification) {
+            self.dismiss_save_confirmation();
             self.ivars().sort_filter_panel.replace(None);
             self.ivars().formatting_panel.replace(None);
-            self.clear_find_matches();
-            self.ivars().find_panel.replace(None);
+            self.dismiss_find_bar();
         }
 
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
             self.layout_main_views();
-            self.recenter_find_panel();
         }
     }
 
@@ -420,36 +516,61 @@ define_class!(
 
         #[unsafe(method(menuUndoChange:))]
         fn menu_undo_change(&self, sender: &AnyObject) {
+            if self.perform_text_action(sel!(undo:), sender) {
+                return;
+            }
             self.with_active_window_delegate(|delegate| delegate.undo_change(sel!(undoChange:), sender));
         }
 
         #[unsafe(method(menuRedoChange:))]
         fn menu_redo_change(&self, sender: &AnyObject) {
+            if self.perform_text_action(sel!(redo:), sender) {
+                return;
+            }
             self.with_active_window_delegate(|delegate| delegate.redo_change(sel!(redoChange:), sender));
         }
 
         #[unsafe(method(menuCopySelection:))]
         fn menu_copy_selection(&self, sender: &AnyObject) {
+            if self.perform_text_action(sel!(copy:), sender) {
+                return;
+            }
             self.with_active_window_delegate(|delegate| {
                 delegate.copy_selection(sel!(copySelection:), sender)
             });
         }
 
+        #[unsafe(method(menuPasteSelection:))]
+        fn menu_paste_selection(&self, sender: &AnyObject) {
+            if self.perform_text_action(sel!(paste:), sender) {
+                return;
+            }
+            self.with_active_window_delegate(|delegate| {
+                delegate.paste_selection(sel!(pasteSelection:), sender)
+            });
+        }
+
+        #[unsafe(method(menuSelectAll:))]
+        fn menu_select_all(&self, sender: &AnyObject) {
+            if self.perform_text_action(sel!(selectAll:), sender) {
+                return;
+            }
+            self.with_active_window_delegate(|delegate| delegate.select_all(sel!(selectAll:), sender));
+        }
+
+        #[unsafe(method(menuFindPrevious:))]
+        fn menu_find_previous(&self, sender: &AnyObject) {
+            self.with_active_window_delegate(|delegate| delegate.find_previous(sel!(findPrevious:), sender));
+        }
+
+        #[unsafe(method(menuFindNext:))]
+        fn menu_find_next(&self, sender: &AnyObject) {
+            self.with_active_window_delegate(|delegate| delegate.find_next(sel!(findNext:), sender));
+        }
+
         #[unsafe(method(menuFind:))]
         fn menu_find(&self, sender: &AnyObject) {
             self.with_active_window_delegate(|delegate| delegate.open_find(sel!(openFind:), sender));
-        }
-
-        #[unsafe(method(menuToggleHeader:))]
-        fn menu_toggle_header(&self, sender: &AnyObject) {
-            self.with_active_window_delegate(|delegate| delegate.toggle_header(sel!(toggleHeader:), sender));
-        }
-
-        #[unsafe(method(menuSetSkipRows:))]
-        fn menu_set_skip_rows(&self, sender: &AnyObject) {
-            self.with_active_window_delegate(|delegate| {
-                delegate.set_skip_rows_from_menu(sel!(setSkipRowsFromMenu:), sender)
-            });
         }
 
         #[unsafe(method(menuOpenFormatting:))]
@@ -526,83 +647,11 @@ define_class!(
             });
         }
 
-        #[unsafe(method(toggleHeader:))]
-        fn toggle_header(&self, sender: &AnyObject) {
-            if self.is_saving() {
-                return;
-            }
-            let checked = sender
-                .downcast_ref::<NSButton>()
-                .map(|button| button.state() == NSControlStateValueOn)
-                .unwrap_or_else(|| !self.ivars().state.borrow().first_row_is_header);
-            let result = {
-                let mut state = self.ivars().state.borrow_mut();
-                state.first_row_is_header = checked;
-                state.reopen_with_options()
-            };
-            self.handle_result(result);
-            self.rebuild_columns();
-            self.refresh_table();
-        }
-
-        #[unsafe(method(setSkipRowsFromMenu:))]
-        fn set_skip_rows_from_menu(&self, _sender: &AnyObject) {
-            let mtm = self.mtm();
-            let alert = NSAlert::new(mtm);
-            alert.setMessageText(&NSString::from_str("Set Skip Rows"));
-            alert.setInformativeText(&NSString::from_str(
-                "Choose how many rows to ignore before reading the CSV data.",
-            ));
-            alert.addButtonWithTitle(&NSString::from_str("Apply"));
-            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-
-            let field = NSTextField::textFieldWithString(
-                &NSString::from_str(&self.ivars().state.borrow().skip_rows.to_string()),
-                mtm,
-            );
-            field.setFrame(NSRect::new(
-                NSPoint::new(0.0, 0.0),
-                NSSize::new(180.0, 24.0),
-            ));
-            alert.setAccessoryView(Some(&field));
-
-            if alert.runModal() != NSAlertFirstButtonReturn {
-                return;
-            }
-
-            let value = field
-                .stringValue()
-                .to_string()
-                .trim()
-                .parse::<usize>()
-                .unwrap_or(0);
-            let result = {
-                let mut state = self.ivars().state.borrow_mut();
-                state.skip_rows = value;
-                state.reopen_with_options()
-            };
-            self.handle_result(result);
-            self.rebuild_columns();
-            self.refresh_table();
-        }
-
-        #[unsafe(method(applySkipRows:))]
-        fn apply_skip_rows(&self, sender: &AnyObject) {
-            let value = sender
-                .downcast_ref::<NSTextField>()
-                .map(|field| field.stringValue().to_string())
-                .unwrap_or_default()
-                .trim()
-                .parse::<usize>()
-                .unwrap_or(0);
-            let result = {
-                let mut state = self.ivars().state.borrow_mut();
-                state.skip_rows = value;
-                state.reopen_with_options()
-            };
-            self.handle_result(result);
-            self.rebuild_columns();
-            self.refresh_table();
+        #[unsafe(method(menuEditHeader:))]
+        fn menu_edit_header(&self, sender: &AnyObject) {
+            self.with_active_window_delegate(|delegate| {
+                delegate.edit_selected_header(sel!(editHeader:), sender)
+            });
         }
 
         #[unsafe(method(applyFilter:))]
@@ -617,6 +666,7 @@ define_class!(
                 .borrow_mut()
                 .filter_active_column_contains(needle);
             self.handle_result(result);
+            self.update_column_headers();
             self.refresh_table();
         }
 
@@ -731,13 +781,26 @@ define_class!(
                 return;
             }
             self.ivars().state.borrow_mut().last_error = None;
+            if let Some(panel) = self.ivars().sort_filter_panel.borrow().as_ref() {
+                panel.window.orderOut(None);
+            }
+            self.ivars().sort_filter_panel.replace(None);
+            self.update_column_headers();
             self.refresh_table();
-            NSApplication::sharedApplication(self.mtm()).stopModalWithCode(NSModalResponseOK);
+            if let Some(window) = self.ivars().window.get() {
+                window.makeKeyAndOrderFront(None);
+            }
         }
 
         #[unsafe(method(cancelSortFilter:))]
         fn cancel_sort_filter(&self, _sender: &AnyObject) {
-            NSApplication::sharedApplication(self.mtm()).stopModalWithCode(NSModalResponseCancel);
+            if let Some(panel) = self.ivars().sort_filter_panel.borrow().as_ref() {
+                panel.window.orderOut(None);
+            }
+            self.ivars().sort_filter_panel.replace(None);
+            if let Some(window) = self.ivars().window.get() {
+                window.makeKeyAndOrderFront(None);
+            }
         }
 
         #[unsafe(method(doneFormatting:))]
@@ -745,39 +808,20 @@ define_class!(
             let Some(options) = self.collect_formatting_draft() else {
                 return;
             };
-            let previous = {
-                let state = self.ivars().state.borrow();
-                FormattingDraft {
-                    first_row_is_header: state.first_row_is_header,
-                    skip_rows: state.skip_rows,
-                    delimiter: state.delimiter,
+            let result = self.ivars().state.borrow_mut().apply_import_settings(options);
+            match result {
+                Ok(true) => {
+                    self.rebuild_columns();
+                    self.refresh_table();
                 }
-            };
-            let result = {
-                let mut state = self.ivars().state.borrow_mut();
-                state.first_row_is_header = options.first_row_is_header;
-                state.skip_rows = options.skip_rows;
-                state.delimiter = options.delimiter;
-                state.reopen_with_options()
-            };
-            if let Err(err) = result {
-                {
-                    let mut state = self.ivars().state.borrow_mut();
-                    state.first_row_is_header = previous.first_row_is_header;
-                    state.skip_rows = previous.skip_rows;
-                    state.delimiter = previous.delimiter;
+                Ok(false) => {}
+                Err(error) => {
+                    if let Some(panel) = self.ivars().formatting_panel.borrow().as_ref() {
+                        panel.error_label.setStringValue(&NSString::from_str(&error));
+                    }
+                    return;
                 }
-                if let Some(panel) = self.ivars().formatting_panel.borrow().as_ref() {
-                    panel
-                        .error_label
-                        .setStringValue(&NSString::from_str(&err.to_string()));
-                }
-                self.ivars().state.borrow_mut().last_error = Some(err.to_string());
-                return;
             }
-            self.ivars().state.borrow_mut().last_error = None;
-            self.rebuild_columns();
-            self.refresh_table();
             NSApplication::sharedApplication(self.mtm()).stopModalWithCode(NSModalResponseOK);
         }
 
@@ -831,6 +875,20 @@ define_class!(
             self.copy_selection_to_pasteboard();
         }
 
+        #[unsafe(method(pasteSelection:))]
+        fn paste_selection(&self, _sender: &AnyObject) {
+            self.paste_selection_from_pasteboard();
+        }
+
+        #[unsafe(method(selectAll:))]
+        fn select_all(&self, _sender: &AnyObject) {
+            if self.is_saving() {
+                return;
+            }
+            self.ivars().state.borrow_mut().selection = crate::selection::Selection::All;
+            self.refresh_table();
+        }
+
         #[unsafe(method(openFind:))]
         fn open_find(&self, _sender: &AnyObject) {
             self.present_find_panel();
@@ -844,6 +902,32 @@ define_class!(
         #[unsafe(method(findNext:))]
         fn find_next(&self, _sender: &AnyObject) {
             self.step_find_match(1);
+        }
+
+        #[unsafe(method(closeFind:))]
+        fn close_find(&self, _sender: &AnyObject) {
+            self.dismiss_find_bar();
+        }
+
+        #[unsafe(method(pollFind:))]
+        fn poll_find(&self, _sender: &AnyObject) {
+            self.poll_find_work();
+        }
+
+        #[unsafe(method(previewCell:))]
+        fn preview_cell(&self, _sender: &AnyObject) {
+            self.preview_selected_cell();
+        }
+
+        #[unsafe(method(clearFilters:))]
+        fn clear_filters(&self, _sender: &AnyObject) {
+            if self.is_saving() {
+                return;
+            }
+            let result = self.ivars().state.borrow_mut().clear_filters();
+            self.handle_result(result);
+            self.update_column_headers();
+            self.refresh_table();
         }
 
         #[unsafe(method(sortDescending:))]
@@ -946,6 +1030,11 @@ define_class!(
             self.save_document_with_prompt();
         }
 
+        #[unsafe(method(dismissSaveConfirmation:))]
+        fn dismiss_save_confirmation_action(&self, _sender: &AnyObject) {
+            self.dismiss_save_confirmation();
+        }
+
         #[unsafe(method(editClickedCell:))]
         fn edit_clicked_cell(&self, _sender: &AnyObject) {
             if self.is_saving() {
@@ -966,11 +1055,11 @@ define_class!(
                 else {
                     return;
                 };
-                self.ivars()
-                    .state
-                    .borrow_mut()
-                    .select_cell(row as usize, column);
-                table.editColumn_row_withEvent_select(column as NSInteger, row, None, true);
+                let mut state = self.ivars().state.borrow_mut();
+                let grid_row = row as usize + state.header_row_count();
+                state.select_cell(grid_row, column);
+                drop(state);
+                self.edit_top_left_selected_cell(None);
             }
         }
 
@@ -980,6 +1069,12 @@ define_class!(
                 return;
             }
             self.edit_top_left_selected_cell(None);
+        }
+
+        #[unsafe(method(editHeader:))]
+        fn edit_selected_header(&self, _sender: &AnyObject) {
+            let column = self.ivars().state.borrow().selection.active_cell().column;
+            self.edit_header(column, None);
         }
     }
 );
@@ -1048,6 +1143,24 @@ impl Delegate {
         } else {
             false
         }
+    }
+
+    fn perform_text_action(&self, action: Sel, sender: &AnyObject) -> bool {
+        let app = NSApplication::sharedApplication(self.mtm());
+        let Some(responder) = app.keyWindow().and_then(|window| window.firstResponder()) else {
+            return false;
+        };
+        let Ok(text_view) = responder.downcast::<NSTextView>() else {
+            return false;
+        };
+        unsafe { text_view.tryToPerform_with(action, Some(sender)) }
+    }
+
+    fn text_view_is_first_responder(&self) -> bool {
+        NSApplication::sharedApplication(self.mtm())
+            .keyWindow()
+            .and_then(|window| window.firstResponder())
+            .is_some_and(|responder| responder.downcast::<NSTextView>().is_ok())
     }
 
     pub(crate) fn is_saving(&self) -> bool {

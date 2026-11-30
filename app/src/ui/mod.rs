@@ -15,8 +15,11 @@
 //! The submodules reach each other's items through `use super::*`; the
 //! `pub(crate) use` re-exports below make that possible without per-item imports.
 
+mod context_menu;
 mod delegate;
 mod dialogs;
+mod find;
+mod header_edit;
 mod input;
 mod panels;
 mod views;
@@ -29,31 +32,24 @@ pub(crate) use panels::*;
 pub(crate) use views::*;
 pub(crate) use widgets::*;
 
-use crate::selection::Cell;
-use crate::state::{EditableState, SelectionMetric};
+use crate::state::{EditableState, ImportSettings, SelectionMetric, MAX_VISIBLE_COLUMNS};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::Message;
 use objc2_app_kit::{
-    NSBox, NSPopUpButton, NSProgressIndicator, NSScrollView, NSTextField, NSView, NSWindow,
+    NSBox, NSButton, NSPopUpButton, NSPopover, NSProgressIndicator, NSScrollView, NSTextField,
+    NSToolbar, NSWindow,
 };
+use objc2_foundation::NSTimer;
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 
-pub(crate) const TOOLBAR_HEIGHT: f64 = 44.0;
-pub(crate) const TOOLBAR_BUTTON_HEIGHT: f64 = 28.0;
-pub(crate) const TOOLBAR_HORIZONTAL_PADDING: f64 = 12.0;
-pub(crate) const TOOLBAR_VERTICAL_PADDING: f64 = 8.0;
-pub(crate) const TOOLBAR_BUTTON_GAP: f64 = 8.0;
-pub(crate) const TOOLBAR_ROW_GAP: f64 = 6.0;
 pub(crate) const STATUS_HEIGHT: f64 = 36.0;
 pub(crate) const STATUS_LABEL_HEIGHT: f64 = 20.0;
 pub(crate) const STATUS_CONTROL_HEIGHT: f64 = 24.0;
 pub(crate) const STATUS_SEPARATOR_HEIGHT: f64 = 1.0;
 pub(crate) const STATUS_SIDE_PADDING: f64 = 12.0;
 pub(crate) const STATUS_LABEL_GAP: f64 = 12.0;
-pub(crate) const FIND_WINDOW_WIDTH: f64 = 540.0;
-pub(crate) const FIND_WINDOW_HEIGHT: f64 = 112.0;
-pub(crate) const MAX_VISIBLE_COLUMNS: usize = 1_024;
 pub(crate) const ROW_NUMBER_COLUMN: &str = "__row_number__";
 pub(crate) const APPLE_ACCENT_COLOR_KEY: &str = "AppleAccentColor";
 pub(crate) const KEY_RETURN: u16 = 36;
@@ -72,22 +68,26 @@ pub(crate) struct AppDelegateIvars {
     window: OnceCell<Retained<NSWindow>>,
     window_delegates: RefCell<Vec<Retained<Delegate>>>,
     table: OnceCell<Retained<EditableTableView>>,
-    toolbar: OnceCell<Retained<NSView>>,
+    toolbar: OnceCell<Retained<NSToolbar>>,
+    toolbar_delegate: OnceCell<Retained<ToolbarDelegate>>,
     scroll: OnceCell<Retained<NSScrollView>>,
     saving_overlay: OnceCell<Retained<NSBox>>,
     saving_progress: OnceCell<Retained<NSProgressIndicator>>,
     saving_label: OnceCell<Retained<NSTextField>>,
+    save_confirmation: RefCell<Option<(Retained<NSPopover>, Retained<NSTimer>)>>,
     status_bar: OnceCell<Retained<NSBox>>,
     status_separator: OnceCell<Retained<NSBox>>,
     status: OnceCell<Retained<NSTextField>>,
+    clear_filters: OnceCell<Retained<NSButton>>,
+    column_widths: RefCell<HashMap<usize, f64>>,
+    column_ids: RefCell<Vec<usize>>,
     selection_status: OnceCell<Retained<NSPopUpButton>>,
     selected_selection_metric: RefCell<SelectionMetric>,
     sort_filter_panel: RefCell<Option<SortFilterPanel>>,
     formatting_panel: RefCell<Option<FormattingPanel>>,
-    find_panel: RefCell<Option<FindPanel>>,
-    find_query: RefCell<String>,
-    find_matches: RefCell<Vec<Cell>>,
-    find_index: RefCell<Option<usize>>,
+    find_bar: OnceCell<find::FindBar>,
+    find_state: RefCell<find::FindState>,
+    header_edit: RefCell<Option<header_edit::HeaderEdit>>,
     drag_selection: RefCell<Option<DragSelection>>,
     is_saving: RefCell<bool>,
     state: RefCell<EditableState>,
@@ -116,13 +116,6 @@ pub(crate) enum WelcomeChoice {
     Open,
     Cancel,
     Quit,
-}
-
-/// Validated values collected from the Formatting panel before they are applied.
-pub(crate) struct FormattingDraft {
-    pub(crate) first_row_is_header: bool,
-    pub(crate) skip_rows: usize,
-    pub(crate) delimiter: u8,
 }
 
 /// Reinterpret a typed objc reference as an untyped `AnyObject`, for the AppKit
