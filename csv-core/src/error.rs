@@ -7,6 +7,7 @@ pub enum CsvError {
     Io(io::Error),
     InvalidRow { row: usize },
     InvalidColumn { column: usize },
+    MissingHeader,
     InvalidReorder { from: usize, to: usize },
     UnsupportedEncoding(&'static str),
     Parse(String),
@@ -18,6 +19,7 @@ impl fmt::Display for CsvError {
             CsvError::Io(err) => write!(f, "{err}"),
             CsvError::InvalidRow { row } => write!(f, "invalid row index {row}"),
             CsvError::InvalidColumn { column } => write!(f, "invalid column index {column}"),
+            CsvError::MissingHeader => write!(f, "the CSV has no header row"),
             CsvError::InvalidReorder { from, to } => {
                 write!(f, "cannot reorder item from {from} to {to}")
             }
