@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 editable-csv-core = { path = "../csv-core" }
 objc2 = "0.6.4"
