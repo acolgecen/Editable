@@ -5,8 +5,10 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CellCoord {
@@ -98,11 +100,19 @@ impl Source {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+struct HeaderRow {
+    values: Vec<String>,
+    explicit_blanks: HashSet<usize>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct CsvDocumentSnapshot {
-    view_rows: Vec<usize>,
+    row_order: Arc<Vec<usize>>,
+    filtered_rows: Option<Arc<Vec<usize>>>,
+    headers: Option<Arc<HeaderRow>>,
     column_order: Vec<usize>,
-    inserted_rows: Vec<Vec<String>>,
-    inserted_columns: Vec<Vec<String>>,
+    inserted_rows: usize,
+    inserted_columns: usize,
     deleted_rows: HashSet<usize>,
     deleted_columns: HashSet<usize>,
     edits: HashMap<CellCoord, String>,
@@ -111,18 +121,20 @@ pub struct CsvDocumentSnapshot {
     dirty: bool,
 }
 
+#[derive(Clone)]
 pub struct CsvDocument {
     path: Option<PathBuf>,
-    source: Source,
+    source: Arc<Source>,
     dialect: CsvDialect,
-    records: Vec<RecordIndex>,
+    records: Arc<[RecordIndex]>,
     skipped_rows: Vec<Vec<String>>,
-    data_rows: Vec<usize>,
-    view_rows: Vec<usize>,
-    headers: Option<Vec<String>>,
+    data_rows: Arc<[usize]>,
+    row_order: Arc<Vec<usize>>,
+    filtered_rows: Option<Arc<Vec<usize>>>,
+    headers: Option<Arc<HeaderRow>>,
     column_order: Vec<usize>,
-    inserted_rows: Vec<Vec<String>>,
-    inserted_columns: Vec<Vec<String>>,
+    inserted_rows: usize,
+    inserted_columns: usize,
     deleted_rows: HashSet<usize>,
     deleted_columns: HashSet<usize>,
     edits: HashMap<CellCoord, String>,
@@ -149,20 +161,32 @@ impl CsvDocument {
             dialect.delimiter = delimiter;
         }
         let records = parse_records(source.bytes(), dialect)?;
-        let first_data_record = options.skip_rows + usize::from(options.first_row_is_header);
+        let first_data_record = options
+            .skip_rows
+            .saturating_add(usize::from(options.first_row_is_header));
         let skipped_rows = records
             .iter()
             .take(options.skip_rows)
             .map(|record| read_record(source.bytes(), record, dialect))
             .collect::<Vec<_>>();
         let data_rows = (first_data_record..records.len()).collect::<Vec<_>>();
-        let view_rows = (0..data_rows.len()).collect::<Vec<_>>();
+        let row_order = (0..data_rows.len()).collect();
         let headers = if options.first_row_is_header && options.skip_rows < records.len() {
-            Some(read_record(
-                source.bytes(),
-                &records[options.skip_rows],
-                dialect,
-            ))
+            let record = &records[options.skip_rows];
+            let values = read_record(source.bytes(), record, dialect);
+            let explicit_blanks = record
+                .fields
+                .iter()
+                .zip(&values)
+                .enumerate()
+                .filter_map(|(column, (field, value))| {
+                    (field.quoted && value.is_empty()).then_some(column)
+                })
+                .collect();
+            Some(Arc::new(HeaderRow {
+                values,
+                explicit_blanks,
+            }))
         } else {
             None
         };
@@ -175,16 +199,17 @@ impl CsvDocument {
 
         Ok(Self {
             path,
-            source,
+            source: Arc::new(source),
             dialect,
-            records,
+            records: records.into(),
             skipped_rows,
-            data_rows,
-            view_rows,
+            data_rows: data_rows.into(),
+            row_order: Arc::new(row_order),
+            filtered_rows: None,
             headers,
             column_order: (0..column_count).collect(),
-            inserted_rows: Vec::new(),
-            inserted_columns: Vec::new(),
+            inserted_rows: 0,
+            inserted_columns: 0,
             deleted_rows: HashSet::new(),
             deleted_columns: HashSet::new(),
             edits: HashMap::new(),
@@ -211,22 +236,52 @@ impl CsvDocument {
     }
 
     pub fn headers(&self) -> Option<&[String]> {
-        self.headers.as_deref()
+        self.headers
+            .as_ref()
+            .map(|headers| headers.values.as_slice())
     }
 
     pub fn header(&self, column: usize) -> Option<&str> {
         let real_column = self.real_column(column)?;
-        self.headers
-            .as_ref()
+        self.headers()
             .and_then(|headers| headers.get(real_column))
             .map(String::as_str)
     }
 
+    pub fn set_header(&mut self, column: usize, value: String) -> Result<()> {
+        let real_column = self
+            .real_column(column)
+            .ok_or(CsvError::InvalidColumn { column })?;
+        let headers = self.headers.as_mut().ok_or(CsvError::MissingHeader)?;
+        if headers.values.get(real_column).map_or("", String::as_str) == value {
+            return Ok(());
+        }
+        let headers = Arc::make_mut(headers);
+        if real_column >= headers.values.len() {
+            headers.values.resize(real_column + 1, String::new());
+        }
+        if value.is_empty() {
+            headers.explicit_blanks.insert(real_column);
+        } else {
+            headers.explicit_blanks.remove(&real_column);
+        }
+        headers.values[real_column] = value;
+        self.dirty = true;
+        Ok(())
+    }
+
     pub fn row_count(&self) -> usize {
-        self.visible_storage_row_count()
+        self.visible_rows().len()
+    }
+
+    pub fn total_row_count(&self) -> usize {
+        self.row_order.len()
     }
 
     pub fn column_count(&self) -> usize {
+        if self.deleted_columns.is_empty() {
+            return self.column_order.len();
+        }
         self.column_order
             .iter()
             .filter(|column| !self.deleted_columns.contains(column))
@@ -236,19 +291,21 @@ impl CsvDocument {
     pub fn edit_stats(&self) -> EditStats {
         EditStats {
             edited_cells: self.edits.len(),
-            inserted_rows: self.inserted_rows.len(),
+            inserted_rows: self.inserted_rows,
             deleted_rows: self.deleted_rows.len(),
-            inserted_columns: self.inserted_columns.len(),
+            inserted_columns: self.inserted_columns,
             deleted_columns: self.deleted_columns.len(),
         }
     }
 
     pub fn snapshot(&self) -> CsvDocumentSnapshot {
         CsvDocumentSnapshot {
-            view_rows: self.view_rows.clone(),
+            row_order: self.row_order.clone(),
+            filtered_rows: self.filtered_rows.clone(),
+            headers: self.headers.clone(),
             column_order: self.column_order.clone(),
-            inserted_rows: self.inserted_rows.clone(),
-            inserted_columns: self.inserted_columns.clone(),
+            inserted_rows: self.inserted_rows,
+            inserted_columns: self.inserted_columns,
             deleted_rows: self.deleted_rows.clone(),
             deleted_columns: self.deleted_columns.clone(),
             edits: self.edits.clone(),
@@ -259,7 +316,9 @@ impl CsvDocument {
     }
 
     pub fn restore_snapshot(&mut self, snapshot: CsvDocumentSnapshot) {
-        self.view_rows = snapshot.view_rows;
+        self.row_order = snapshot.row_order;
+        self.filtered_rows = snapshot.filtered_rows;
+        self.headers = snapshot.headers;
         self.column_order = snapshot.column_order;
         self.inserted_rows = snapshot.inserted_rows;
         self.inserted_columns = snapshot.inserted_columns;
@@ -274,31 +333,30 @@ impl CsvDocument {
     pub fn cell(&self, row: usize, column: usize) -> Option<String> {
         let real_column = self.real_column(column)?;
         let storage_row = self.storage_row(row)?;
+        Some(self.cell_from_storage_row(storage_row, real_column))
+    }
+
+    pub fn row_cells(&self, row: usize) -> impl Iterator<Item = String> + '_ {
+        self.storage_row(row)
+            .into_iter()
+            .flat_map(move |storage_row| {
+                self.column_order
+                    .iter()
+                    .copied()
+                    .filter(|column| !self.deleted_columns.contains(column))
+                    .map(move |column| self.cell_from_storage_row(storage_row, column))
+            })
+    }
+
+    fn cell_from_storage_row(&self, storage_row: usize, real_column: usize) -> String {
         if let Some(value) = self.edits.get(&CellCoord {
             row: storage_row,
             column: real_column,
         }) {
-            return Some(value.clone());
+            return value.clone();
         }
 
-        if let Some(inserted) = self.inserted_row_index(storage_row) {
-            return self
-                .inserted_rows
-                .get(inserted)
-                .and_then(|values| values.get(real_column).cloned())
-                .or_else(|| Some(String::new()));
-        }
-
-        if self.deleted_rows.contains(&storage_row) {
-            return None;
-        }
-        let record_idx = *self.data_rows.get(storage_row)?;
-        let record = self.records.get(record_idx)?;
-        record
-            .fields
-            .get(real_column)
-            .map(|field| decode_field(self.source.bytes(), *field, self.dialect))
-            .or_else(|| Some(String::new()))
+        self.cell_from_data_row(storage_row, real_column)
     }
 
     pub fn set_cell(&mut self, row: usize, column: usize, value: impl Into<String>) -> Result<()> {
@@ -321,24 +379,34 @@ impl CsvDocument {
         if at > self.row_count() {
             return Err(CsvError::InvalidRow { row: at });
         }
-        let row = vec![String::new(); self.column_count()];
-        let storage_row = self.data_rows.len() + self.inserted_rows.len();
-        self.inserted_rows.push(row);
-        let view_index = self.view_index_for_visible_insertion(at);
-        self.view_rows.insert(view_index, storage_row);
+        let storage_row = self.data_rows.len() + self.inserted_rows;
+        self.inserted_rows += 1;
+        let order_index = self.row_order_index(at).unwrap_or(self.row_order.len());
+        Arc::make_mut(&mut self.row_order).insert(order_index, storage_row);
+        if let Some(rows) = &mut self.filtered_rows {
+            Arc::make_mut(rows).insert(at, storage_row);
+        }
         self.dirty = true;
         Ok(())
     }
 
     pub fn delete_row(&mut self, row: usize) -> Result<()> {
-        if row >= self.row_count() {
-            return Err(CsvError::InvalidRow { row });
+        let index = self
+            .row_order_index(row)
+            .ok_or(CsvError::InvalidRow { row })?;
+        let row_order = Arc::make_mut(&mut self.row_order);
+        let storage_row = row_order.remove(index);
+        let filtered_rows = self.filtered_rows.as_mut().map(Arc::make_mut);
+        if let Some(rows) = filtered_rows {
+            rows.remove(row);
         }
-        let storage_row = self.storage_row(row).ok_or(CsvError::InvalidRow { row })?;
-        if let Some(inserted) = self.inserted_row_index(storage_row) {
-            self.inserted_rows.remove(inserted);
-            self.view_rows.retain(|row| *row != storage_row);
-            for row in &mut self.view_rows {
+        if self.inserted_row_index(storage_row).is_some() {
+            self.inserted_rows -= 1;
+            let filtered_row_ids = self.filtered_rows.as_mut().map(Arc::make_mut);
+            for row in Arc::make_mut(&mut self.row_order)
+                .iter_mut()
+                .chain(filtered_row_ids.into_iter().flatten())
+            {
                 if *row > storage_row {
                     *row -= 1;
                 }
@@ -362,10 +430,15 @@ impl CsvDocument {
             .max()
             .map(|column| column + 1)
             .unwrap_or(0);
-        self.column_order
-            .insert(at.min(self.column_order.len()), new_column);
-        self.inserted_columns
-            .push(vec![String::new(); self.row_count()]);
+        let order_index = self
+            .column_order
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| !self.deleted_columns.contains(column))
+            .nth(at)
+            .map_or(self.column_order.len(), |(index, _)| index);
+        self.column_order.insert(order_index, new_column);
+        self.inserted_columns += 1;
         self.dirty = true;
         Ok(())
     }
@@ -380,24 +453,20 @@ impl CsvDocument {
     }
 
     pub fn reorder_row(&mut self, from: usize, to: usize) -> Result<()> {
-        let Some(from_storage_row) = self.storage_row(from) else {
-            return Err(CsvError::InvalidReorder { from, to });
-        };
-        let Some(to_storage_row) = self.storage_row(to) else {
-            return Err(CsvError::InvalidReorder { from, to });
-        };
         let from_idx = self
-            .view_rows
-            .iter()
-            .position(|row| *row == from_storage_row)
+            .row_order_index(from)
             .ok_or(CsvError::InvalidReorder { from, to })?;
         let to_idx = self
-            .view_rows
-            .iter()
-            .position(|row| *row == to_storage_row)
+            .row_order_index(to)
             .ok_or(CsvError::InvalidReorder { from, to })?;
-        let row = self.view_rows.remove(from_idx);
-        self.view_rows.insert(to_idx, row);
+        let row_order = Arc::make_mut(&mut self.row_order);
+        let row = row_order.remove(from_idx);
+        row_order.insert(to_idx, row);
+        if let Some(rows) = &mut self.filtered_rows {
+            let rows = Arc::make_mut(rows);
+            let row = rows.remove(from);
+            rows.insert(to, row);
+        }
         self.dirty = true;
         Ok(())
     }
@@ -420,7 +489,7 @@ impl CsvDocument {
         if let Some(filter) = filter {
             self.filters.push(legacy_filter_rule(real_column, filter));
         }
-        self.refresh_view();
+        self.refresh_filtered_rows();
         Ok(())
     }
 
@@ -438,7 +507,7 @@ impl CsvDocument {
             });
         }
         self.filters = real_rules;
-        self.refresh_view();
+        self.refresh_filtered_rows();
         Ok(())
     }
 
@@ -466,8 +535,11 @@ impl CsvDocument {
                 direction: key.direction,
             });
         }
-        self.sort_keys = real_keys;
-        self.refresh_view();
+        if !real_keys.is_empty() || !self.sort_keys.is_empty() {
+            self.sort_keys = real_keys;
+            self.refresh_sort_order();
+            self.refresh_filtered_rows();
+        }
         Ok(())
     }
 
@@ -486,7 +558,23 @@ impl CsvDocument {
     pub fn save_to(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let bytes = self.to_csv_bytes();
-        std::fs::write(path, &bytes)?;
+        let target =
+            if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+                fs::canonicalize(path)?
+            } else {
+                path.to_path_buf()
+            };
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(&bytes)?;
+        temporary.flush()?;
+        if let Ok(metadata) = fs::metadata(&target) {
+            temporary
+                .as_file()
+                .set_permissions(metadata.permissions())?;
+        }
+        temporary.as_file().sync_all()?;
+        temporary.persist(&target).map_err(|error| error.error)?;
         self.rebase_saved_bytes(path.to_path_buf(), bytes)?;
         self.dirty = false;
         Ok(())
@@ -524,7 +612,10 @@ impl CsvDocument {
                 })
             })
             .collect();
-        saved.refresh_view();
+        if !saved.sort_keys.is_empty() {
+            saved.refresh_sort_order();
+        }
+        saved.refresh_filtered_rows();
 
         *self = saved;
         Ok(())
@@ -547,10 +638,19 @@ impl CsvDocument {
     }
 
     fn to_csv_bytes_with_dialect(&self, dialect: CsvDialect, trim_empty_edges: bool) -> Vec<u8> {
-        let data_rows = (0..self.row_count())
-            .map(|row| {
-                (0..self.column_count())
-                    .map(|column| self.cell(row, column).unwrap_or_default())
+        let columns: Vec<_> = self
+            .column_order
+            .iter()
+            .copied()
+            .filter(|column| !self.deleted_columns.contains(column))
+            .collect();
+        let data_rows = self
+            .row_order
+            .iter()
+            .map(|&row| {
+                columns
+                    .iter()
+                    .map(|&column| self.cell_from_storage_row(row, column))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -562,20 +662,18 @@ impl CsvDocument {
         let retained_columns = if trim_empty_edges {
             retained_column_count(self, &data_rows[..retained_data_rows])
         } else {
-            self.column_count()
+            columns.len()
         };
 
         let mut records = Vec::new();
         records.extend(self.skipped_rows.iter().cloned());
+        let header_index = records.len();
         if let Some(headers) = &self.headers {
             if retained_columns > 0 || !trim_empty_edges {
-                let visible_headers = (0..retained_columns)
-                    .map(|column| {
-                        self.real_column(column)
-                            .and_then(|real| headers.get(real))
-                            .cloned()
-                            .unwrap_or_default()
-                    })
+                let visible_headers = columns
+                    .iter()
+                    .take(retained_columns)
+                    .map(|&column| headers.values.get(column).cloned().unwrap_or_default())
                     .collect::<Vec<_>>();
                 records.push(visible_headers);
             }
@@ -589,7 +687,19 @@ impl CsvDocument {
 
         let mut out = String::new();
         for (idx, record) in records.iter().enumerate() {
-            write_record(&mut out, record, dialect);
+            let headers = self.headers.as_ref().filter(|_| idx == header_index);
+            write_record(
+                &mut out,
+                record.iter().enumerate().map(|(column, value)| {
+                    let quote_empty = headers.is_some_and(|headers| {
+                        columns
+                            .get(column)
+                            .is_some_and(|id| headers.explicit_blanks.contains(id))
+                    });
+                    (value.as_str(), quote_empty)
+                }),
+                dialect,
+            );
             if idx + 1 < records.len() {
                 out.push_str(dialect.line_ending.as_str());
             }
@@ -597,69 +707,55 @@ impl CsvDocument {
         out.into_bytes()
     }
 
-    fn refresh_view(&mut self) {
+    fn refresh_sort_order(&mut self) {
         let mut rows = (0..self.data_rows.len())
             .filter(|row| !self.deleted_rows.contains(row))
-            .filter(|row| self.row_matches_filters(*row))
             .collect::<Vec<_>>();
 
+        rows.extend(
+            self.row_order
+                .iter()
+                .copied()
+                .filter(|row| self.inserted_row_index(*row).is_some()),
+        );
         if !self.sort_keys.is_empty() {
-            let keys = self.sort_keys.clone();
-            rows.par_sort_by(|left, right| self.compare_rows(*left, *right, &keys));
+            rows.par_sort_by(|left, right| self.compare_rows(*left, *right, &self.sort_keys));
         }
-        let inserted_rows = self
-            .view_rows
-            .iter()
-            .copied()
-            .filter(|row| self.inserted_row_index(*row).is_some())
-            .collect::<Vec<_>>();
-        rows.extend(inserted_rows);
-        self.view_rows = rows;
+        self.row_order = Arc::new(rows);
     }
 
-    fn visible_storage_row_count(&self) -> usize {
-        self.view_rows
-            .iter()
-            .filter(|row| self.storage_row_is_visible(**row))
-            .count()
+    fn refresh_filtered_rows(&mut self) {
+        self.filtered_rows = (!self.filters.is_empty()).then(|| {
+            Arc::new(
+                self.row_order
+                    .iter()
+                    .copied()
+                    .filter(|row| self.row_matches_filters(*row))
+                    .collect(),
+            )
+        });
     }
 
-    fn visible_storage_row_at(&self, visible_row: usize) -> Option<usize> {
-        self.view_rows
-            .iter()
-            .copied()
-            .filter(|row| self.storage_row_is_visible(*row))
-            .nth(visible_row)
+    fn visible_rows(&self) -> &[usize] {
+        self.filtered_rows.as_deref().unwrap_or(&self.row_order)
     }
 
     fn storage_row(&self, visible_row: usize) -> Option<usize> {
-        self.visible_storage_row_at(visible_row)
-    }
-
-    fn storage_row_is_visible(&self, storage_row: usize) -> bool {
-        if storage_row < self.data_rows.len() {
-            !self.deleted_rows.contains(&storage_row)
-        } else {
-            self.inserted_row_index(storage_row).is_some()
-        }
+        self.visible_rows().get(visible_row).copied()
     }
 
     fn inserted_row_index(&self, storage_row: usize) -> Option<usize> {
         let inserted = storage_row.checked_sub(self.data_rows.len())?;
-        (inserted < self.inserted_rows.len()).then_some(inserted)
+        (inserted < self.inserted_rows).then_some(inserted)
     }
 
-    fn view_index_for_visible_insertion(&self, visible_row: usize) -> usize {
-        if visible_row >= self.row_count() {
-            return self.view_rows.len();
+    fn row_order_index(&self, visible_row: usize) -> Option<usize> {
+        let storage_row = self.storage_row(visible_row)?;
+        if self.filtered_rows.is_some() {
+            self.row_order.iter().position(|row| *row == storage_row)
+        } else {
+            Some(visible_row)
         }
-        self.view_rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| self.storage_row_is_visible(**row))
-            .nth(visible_row)
-            .map(|(index, _)| index)
-            .unwrap_or(self.view_rows.len())
     }
 
     fn shift_inserted_row_edits_after_delete(&mut self, deleted_storage_row: usize) {
@@ -679,17 +775,17 @@ impl CsvDocument {
             .collect();
     }
 
-    fn row_matches_filters(&self, data_row: usize) -> bool {
+    fn row_matches_filters(&self, storage_row: usize) -> bool {
         self.filters.iter().all(|rule| {
-            let value = self.cell_from_data_row(data_row, rule.column);
+            let value = self.cell_from_storage_row(storage_row, rule.column);
             rule_matches_value(rule, &value)
         })
     }
 
     fn compare_rows(&self, left: usize, right: usize, keys: &[SortKey]) -> Ordering {
         for key in keys {
-            let left_value = self.cell_from_data_row(left, key.column);
-            let right_value = self.cell_from_data_row(right, key.column);
+            let left_value = self.cell_from_storage_row(left, key.column);
+            let right_value = self.cell_from_storage_row(right, key.column);
             let left_null = left_value.is_empty();
             let right_null = right_value.is_empty();
             let ordering = match (left_null, right_null) {
@@ -727,11 +823,18 @@ impl CsvDocument {
     }
 
     fn real_column(&self, visible_column: usize) -> Option<usize> {
+        if self.deleted_columns.is_empty() {
+            return self.column_order.get(visible_column).copied();
+        }
         self.column_order
             .iter()
             .copied()
             .filter(|column| !self.deleted_columns.contains(column))
             .nth(visible_column)
+    }
+
+    pub fn column_id(&self, visible_column: usize) -> Option<usize> {
+        self.real_column(visible_column)
     }
 
     fn visible_column(&self, real_column: usize) -> Option<usize> {
@@ -823,12 +926,22 @@ fn read_record(bytes: &[u8], record: &RecordIndex, dialect: CsvDialect) -> Vec<S
         .collect()
 }
 
-fn write_record(out: &mut String, values: &[String], dialect: CsvDialect) {
-    for (idx, value) in values.iter().enumerate() {
+fn write_record<'a>(
+    out: &mut String,
+    values: impl Iterator<Item = (&'a str, bool)>,
+    dialect: CsvDialect,
+) {
+    for (idx, (value, quote_empty)) in values.enumerate() {
         if idx > 0 {
             out.push(dialect.delimiter as char);
         }
-        out.push_str(&encode_field(value, dialect));
+        if quote_empty {
+            let quote = dialect.quote as char;
+            out.push(quote);
+            out.push(quote);
+        } else {
+            out.push_str(&encode_field(value, dialect));
+        }
     }
 }
 
@@ -843,10 +956,13 @@ fn retained_column_count(document: &CsvDocument, rows: &[Vec<String>]) -> usize 
     let header_count = document.headers.as_ref().map_or(0, |headers| {
         (0..document.column_count())
             .rposition(|column| {
-                document
-                    .real_column(column)
-                    .and_then(|real| headers.get(real))
-                    .is_some_and(|value| !value.is_empty())
+                document.real_column(column).is_some_and(|real| {
+                    headers.explicit_blanks.contains(&real)
+                        || headers
+                            .values
+                            .get(real)
+                            .is_some_and(|value| !value.is_empty())
+                })
             })
             .map(|column| column + 1)
             .unwrap_or(0)
@@ -873,7 +989,9 @@ fn trimmed_record(row: &[String], retained_columns: usize) -> Vec<String> {
 fn naturalish_cmp(left: &str, right: &str) -> Ordering {
     match (parse_number(left), parse_number(right)) {
         (Some(left), Some(right)) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
-        _ => left.to_lowercase().cmp(&right.to_lowercase()),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => left.to_lowercase().cmp(&right.to_lowercase()),
     }
 }
 
@@ -963,6 +1081,55 @@ mod tests {
     }
 
     #[test]
+    fn saving_leaves_existing_readers_on_the_original_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("document.csv");
+        fs::write(&path, b"name,status\nAda,old").unwrap();
+        let mut doc = CsvDocument::open(&path, OpenOptions::default()).unwrap();
+        let reader = doc.clone();
+        doc.set_cell(0, 1, "new").unwrap();
+        doc.save_to(&path).unwrap();
+
+        assert_eq!(reader.cell(0, 1).as_deref(), Some("old"));
+        assert_eq!(doc.cell(0, 1).as_deref(), Some("new"));
+        assert_eq!(fs::read(&path).unwrap(), b"name,status\nAda,new");
+    }
+
+    #[test]
+    fn save_keeps_hidden_rows_and_applies_explicit_row_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("filtered.csv");
+        std::fs::write(
+            &path,
+            "name,status\nAda,keep\nGrace,hide\nAlan,keep\nKatherine,keep\nEdsger,hide",
+        )
+        .unwrap();
+        let mut doc = CsvDocument::open(&path, OpenOptions::default()).unwrap();
+        doc.reorder_row(2, 0).unwrap();
+        doc.set_filter(1, Some(ColumnFilter::Equals("keep".into())))
+            .unwrap();
+        assert_eq!(doc.row_count(), 3);
+        assert_eq!(doc.cell(0, 0).as_deref(), Some("Alan"));
+
+        doc.set_cell(0, 0, "Edited").unwrap();
+        doc.insert_row(1).unwrap();
+        doc.set_cell(1, 0, "Inserted").unwrap();
+        doc.set_cell(1, 1, "keep").unwrap();
+        doc.delete_row(3).unwrap();
+        doc.save_to(&path).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "name,status\nEdited,keep\nInserted,keep\nAda,keep\nGrace,hide\nEdsger,hide"
+        );
+        assert_eq!(doc.row_count(), 3);
+        doc.set_filter(1, None).unwrap();
+        assert_eq!(doc.row_count(), 5);
+        assert_eq!(doc.cell(3, 0).as_deref(), Some("Grace"));
+        assert_eq!(doc.cell(4, 0).as_deref(), Some("Edsger"));
+    }
+
+    #[test]
     fn filters_and_sorts() {
         let mut doc = CsvDocument::from_bytes(
             b"name,age\nB,2\nA,10\nC,1\n".to_vec(),
@@ -977,6 +1144,81 @@ mod tests {
         .unwrap();
         assert_eq!(doc.cell(0, 0).unwrap(), "C");
         assert_eq!(doc.cell(2, 0).unwrap(), "A");
+    }
+
+    #[test]
+    fn mixed_values_sort_consistently_in_both_directions() {
+        for values in [["2", "10", "15x"], ["10", "15x", "2"], ["15x", "2", "10"]] {
+            let input = format!("value\n{}", values.join("\n"));
+            let mut doc =
+                CsvDocument::from_bytes(input.into_bytes(), OpenOptions::default()).unwrap();
+            for (direction, expected) in [
+                (SortDirection::Ascending, ["2", "10", "15x"]),
+                (SortDirection::Descending, ["15x", "10", "2"]),
+            ] {
+                doc.sort_by(vec![SortKey {
+                    column: 0,
+                    direction,
+                }])
+                .unwrap();
+                let actual: Vec<_> = (0..doc.row_count())
+                    .map(|row| doc.cell(row, 0).unwrap())
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn reapplying_a_filter_reads_pending_edits_and_insertions() {
+        let mut doc = CsvDocument::from_bytes(
+            b"id,status\n1,Open\n2,Paid\n3,Open".to_vec(),
+            OpenOptions::default(),
+        )
+        .unwrap();
+        let filter = FilterRule {
+            column: 1,
+            operator: FilterOperator::Equals,
+            value: "Open".into(),
+        };
+        doc.set_filter_rules(vec![filter.clone()]).unwrap();
+        doc.set_cell(0, 1, "Paid").unwrap();
+        doc.insert_row(1).unwrap();
+        doc.set_cell(1, 0, "4").unwrap();
+        doc.set_cell(1, 1, "Open").unwrap();
+        assert_eq!(doc.cell(0, 1).as_deref(), Some("Paid"));
+
+        doc.set_filter_rules(vec![filter.clone()]).unwrap();
+        assert_eq!(doc.row_count(), 2);
+        assert_eq!(doc.cell(0, 0).as_deref(), Some("4"));
+        assert_eq!(doc.cell(1, 0).as_deref(), Some("3"));
+
+        doc.set_cell(0, 1, "Paid").unwrap();
+        doc.set_filter_rules(vec![filter]).unwrap();
+        assert_eq!(doc.row_count(), 1);
+        assert_eq!(doc.cell(0, 0).as_deref(), Some("3"));
+        doc.set_filter_rules(Vec::new()).unwrap();
+        assert_eq!(doc.row_count(), 4);
+    }
+
+    #[test]
+    fn sorting_reads_pending_edits_and_insertions() {
+        let mut doc =
+            CsvDocument::from_bytes(b"id,amount\n1,5\n2,10".to_vec(), OpenOptions::default())
+                .unwrap();
+        doc.set_cell(0, 1, "15").unwrap();
+        doc.insert_row(2).unwrap();
+        doc.set_cell(2, 0, "3").unwrap();
+        doc.set_cell(2, 1, "7").unwrap();
+        doc.sort_by(vec![SortKey {
+            column: 1,
+            direction: SortDirection::Ascending,
+        }])
+        .unwrap();
+        let actual: Vec<_> = (0..doc.row_count())
+            .map(|row| doc.cell(row, 0).unwrap())
+            .collect();
+        assert_eq!(actual, ["3", "2", "1"]);
     }
 
     #[test]
@@ -1048,7 +1290,7 @@ mod tests {
         assert_eq!(doc.cell(0, 0).unwrap(), "Large");
 
         let text = String::from_utf8(doc.to_csv_bytes()).unwrap();
-        assert_eq!(text, "name;amount\nLarge;10.5");
+        assert_eq!(text, "name;amount\nSmall;1.25\nLarge;10.5");
     }
 
     #[test]
@@ -1070,6 +1312,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(doc.row_count(), 0);
+        assert_eq!(
+            doc.to_csv_bytes_with_delimiter_untrimmed(b'\t'),
+            b"name\tamount\nSmall\t1,25\nLarge\t10,5"
+        );
     }
 
     #[test]
@@ -1147,6 +1393,17 @@ mod tests {
 
         let text = String::from_utf8(doc.to_csv_bytes()).unwrap();
         assert_eq!(text, "name,year\nAda,1843");
+    }
+
+    #[test]
+    fn clearing_the_only_header_preserves_an_empty_header_record_across_saves() {
+        let mut doc = CsvDocument::from_bytes(b"name".to_vec(), OpenOptions::default()).unwrap();
+        doc.set_header(0, String::new()).unwrap();
+        let bytes = doc.to_csv_bytes();
+        assert_eq!(bytes, b"\"\"");
+        let reopened = CsvDocument::from_bytes(bytes, OpenOptions::default()).unwrap();
+        assert_eq!(reopened.header(0), Some(""));
+        assert_eq!(reopened.to_csv_bytes(), b"\"\"");
     }
 
     #[test]

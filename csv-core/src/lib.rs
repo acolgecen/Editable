@@ -14,4 +14,4 @@ pub use document::{
     FilterRule, OpenOptions, SortDirection, SortKey,
 };
 pub use error::{CsvError, Result};
-pub use parser::{FieldIndex, RecordIndex};
+pub use parser::{decode_field, encode_field, parse_records, FieldIndex, RecordIndex};

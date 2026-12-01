@@ -17,9 +17,6 @@ pub(super) struct HistoryEntry {
     filter_text: String,
 }
 
-// `can_undo`/`can_redo` round out the history API but are currently only
-// exercised by tests.
-#[allow(dead_code)]
 impl EditableState {
     pub fn undo(&mut self) -> bool {
         let Some(entry) = self.undo_stack.pop() else {
@@ -29,6 +26,7 @@ impl EditableState {
             self.redo_stack.push(current);
         }
         self.restore_history_entry(entry);
+        self.document_revision = self.document_revision.wrapping_add(1);
         true
     }
 
@@ -40,6 +38,7 @@ impl EditableState {
             self.push_undo(current);
         }
         self.restore_history_entry(entry);
+        self.document_revision = self.document_revision.wrapping_add(1);
         true
     }
 
@@ -66,14 +65,20 @@ impl EditableState {
             return Err(err);
         }
 
-        if self.history_snapshot().is_some_and(|after| after != before) {
-            self.push_undo(before);
-            self.redo_stack.clear();
+        if let Some(after) = self.history_snapshot() {
+            if after.document != before.document {
+                self.document_revision = self.document_revision.wrapping_add(1);
+            }
+            if after != before {
+                self.push_undo(before);
+                self.redo_stack.clear();
+            }
         }
         Ok(())
     }
 
     pub(super) fn clear_history(&mut self) {
+        self.document_revision = self.document_revision.wrapping_add(1);
         self.undo_stack.clear();
         self.redo_stack.clear();
     }

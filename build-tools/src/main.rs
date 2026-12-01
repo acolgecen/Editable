@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,8 +22,10 @@ fn main() -> io::Result<()> {
 
 fn bundle() -> io::Result<()> {
     let root = workspace_root();
-    let dist = root.join("dist");
-    let app = dist.join(format!("{APP_NAME}.app"));
+    let app = match env::var_os("APP_PATH").filter(|path| !path.is_empty()) {
+        Some(path) => root.join(path),
+        None => root.join("dist").join(format!("{APP_NAME}.app")),
+    };
     let contents = app.join("Contents");
     let macos = contents.join("MacOS");
     let resources = contents.join("Resources");
@@ -105,7 +108,7 @@ fn generate_icon() -> io::Result<()> {
     Ok(())
 }
 
-fn run(program: &str, args: &[&str]) -> io::Result<()> {
+fn run(program: &str, args: &[impl AsRef<OsStr>]) -> io::Result<()> {
     let status = Command::new(program).args(args).status()?;
     if !status.success() {
         Err(io::Error::new(
@@ -118,14 +121,34 @@ fn run(program: &str, args: &[&str]) -> io::Result<()> {
 }
 
 fn sign_app(app: &Path) -> io::Result<()> {
+    let identity = env::var_os("SIGN_IDENTITY")
+        .filter(|identity| !identity.is_empty())
+        .unwrap_or_else(|| OsString::from("-"));
+    println!(
+        "Signing {} with identity '{}'",
+        app.display(),
+        identity.to_string_lossy()
+    );
     run(
         "codesign",
         &[
-            "--force",
-            "--deep",
-            "--sign",
-            "-",
-            app.to_str().expect("app bundle path is valid UTF-8"),
+            OsStr::new("--force"),
+            OsStr::new("--deep"),
+            OsStr::new("--sign"),
+            &identity,
+            app.as_os_str(),
+        ],
+    )?;
+
+    println!("Verifying signature for {}", app.display());
+    run(
+        "codesign",
+        &[
+            OsStr::new("--verify"),
+            OsStr::new("--deep"),
+            OsStr::new("--strict"),
+            OsStr::new("--verbose=2"),
+            app.as_os_str(),
         ],
     )
 }

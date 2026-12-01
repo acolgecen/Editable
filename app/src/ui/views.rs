@@ -1,87 +1,137 @@
 use super::*;
+use editable_csv_core::CsvDocument;
 use objc2::ffi::NSInteger;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType,
-    NSButton, NSCellImagePosition, NSColor, NSControl, NSEvent, NSFont, NSImage, NSImageScaling,
-    NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSTableColumn,
+    NSButton, NSColor, NSEvent, NSFont, NSImage, NSMenu, NSPopUpButton, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSRectFill, NSScrollView, NSTableColumn, NSTableHeaderView,
     NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewGridLineStyle,
-    NSTableViewSelectionHighlightStyle, NSTextAlignment, NSTextField, NSTextFieldCell, NSView,
-    NSWindow, NSWindowStyleMask,
+    NSTableViewSelectionHighlightStyle, NSTextAlignment, NSTextField, NSTextFieldCell, NSTextView,
+    NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier,
+    NSToolbarItem, NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSUserDefaults};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSCopying, NSNotification, NSObject, NSObjectProtocol, NSPoint,
+    NSRect, NSSize, NSString, NSUserDefaults,
+};
 use std::cell::OnceCell;
 
 // Window chrome and the table view: constructing the AppKit view tree
 // (toolbar, table, status bar, saving overlay), laying it out, building the
 // columns, and styling cells.
 
-#[derive(Clone, Copy)]
-pub(crate) enum ToolbarIcon {
-    Formatting,
-    SortFilter,
-    Undo,
-    Redo,
-    Copy,
-    Find,
-    AddRow,
-    AddColumn,
-    DeleteSelection,
-    MoveRowUp,
-    MoveRowDown,
-    MoveColumnLeft,
-    MoveColumnRight,
-    Save,
-}
+const TOOLBAR_FORMAT: &str = "format";
+const TOOLBAR_SORT_FILTER: &str = "sort-filter";
+const TOOLBAR_FIND: &str = "find";
+const TOOLBAR_UNDO: &str = "undo";
+const TOOLBAR_REDO: &str = "redo";
+const TOOLBAR_SAVE: &str = "save";
 
-impl ToolbarIcon {
-    pub(crate) fn symbols(self) -> &'static [&'static str] {
-        match self {
-            Self::Formatting => &["tablecells", "table"],
-            Self::SortFilter => &[
-                "line.3.horizontal.decrease.circle",
-                "line.3.horizontal.decrease",
-            ],
-            Self::Undo => &["arrow.uturn.backward", "gobackward"],
-            Self::Redo => &["arrow.uturn.forward", "goforward"],
-            Self::Copy => &["doc.on.doc", "doc"],
-            Self::Find => &["magnifyingglass"],
-            Self::AddRow => &["plus.rectangle.on.rectangle", "plus.rectangle", "plus"],
-            Self::AddColumn => &["plus.square.on.square", "plus.square", "plus"],
-            Self::DeleteSelection => &["xmark.square", "trash", "minus.square"],
-            Self::MoveRowUp => &["arrow.up.to.line.compact", "arrow.up"],
-            Self::MoveRowDown => &["arrow.down.to.line.compact", "arrow.down"],
-            Self::MoveColumnLeft => &["arrow.left.to.line.compact", "arrow.left"],
-            Self::MoveColumnRight => &["arrow.right.to.line.compact", "arrow.right"],
-            Self::Save => &["square.and.arrow.down", "tray.and.arrow.down"],
+define_class!(
+    // The window delegate retains the toolbar delegate and owns its target.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = *const Delegate]
+    pub(crate) struct ToolbarDelegate;
+
+    unsafe impl NSObjectProtocol for ToolbarDelegate {}
+
+    unsafe impl NSToolbarDelegate for ToolbarDelegate {
+        #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
+        fn default_identifiers(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
+            toolbar_identifiers()
+        }
+
+        #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
+        fn allowed_identifiers(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
+            toolbar_identifiers()
+        }
+
+        #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn toolbar_item(
+            &self,
+            _toolbar: &NSToolbar,
+            identifier: &NSString,
+            _will_insert: bool,
+        ) -> Option<Retained<NSToolbarItem>> {
+            let configuration = match identifier.to_string().as_str() {
+                TOOLBAR_FORMAT => Some(("Format", "tablecells", sel!(openFormatting:), 0)),
+                TOOLBAR_SORT_FILTER => Some((
+                    "Sort & Filter",
+                    "line.3.horizontal.decrease.circle",
+                    sel!(openSortFilter:),
+                    0,
+                )),
+                TOOLBAR_FIND => Some(("Find", "magnifyingglass", sel!(openFind:), 1_000)),
+                TOOLBAR_UNDO => Some((
+                    "Undo",
+                    "arrow.uturn.backward",
+                    sel!(undoChange:),
+                    0,
+                )),
+                TOOLBAR_REDO => Some((
+                    "Redo",
+                    "arrow.uturn.forward",
+                    sel!(redoChange:),
+                    0,
+                )),
+                TOOLBAR_SAVE => Some((
+                    "Save",
+                    "square.and.arrow.down",
+                    sel!(saveDocument:),
+                    1_000,
+                )),
+                _ => None,
+            };
+            configuration.map(|(label, symbol, action, priority)| {
+                let item = NSToolbarItem::initWithItemIdentifier(
+                    NSToolbarItem::alloc(self.mtm()),
+                    identifier,
+                );
+                let label = NSString::from_str(label);
+                item.setLabel(&label);
+                item.setPaletteLabel(&label);
+                item.setToolTip(Some(&label));
+                if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str(symbol),
+                    Some(&label),
+                ) {
+                    image.setTemplate(true);
+                    item.setImage(Some(&image));
+                }
+                item.setVisibilityPriority(priority);
+                if let Some(owner) = unsafe { self.ivars().as_ref() } {
+                    unsafe {
+                        item.setTarget(Some(any_ref(owner)));
+                        item.setAction(Some(action));
+                    }
+                }
+                item
+            })
         }
     }
+);
 
-    pub(crate) fn accessibility_label(self) -> &'static str {
-        match self {
-            Self::Formatting => "table formatting",
-            Self::SortFilter => "sort and filter",
-            Self::Undo => "undo",
-            Self::Redo => "redo",
-            Self::Copy => "copy",
-            Self::Find => "find",
-            Self::AddRow => "add row",
-            Self::AddColumn => "add column",
-            Self::DeleteSelection => "delete selection",
-            Self::MoveRowUp => "move row up",
-            Self::MoveRowDown => "move row down",
-            Self::MoveColumnLeft => "move column left",
-            Self::MoveColumnRight => "move column right",
-            Self::Save => "save",
-        }
-    }
+fn toolbar_identifiers() -> Retained<NSArray<NSString>> {
+    let items = [
+        NSString::from_str(TOOLBAR_FORMAT),
+        NSString::from_str(TOOLBAR_SORT_FILTER),
+        NSString::from_str(TOOLBAR_FIND),
+        NSString::from_str(TOOLBAR_UNDO),
+        NSString::from_str(TOOLBAR_REDO),
+        unsafe { NSToolbarFlexibleSpaceItemIdentifier }.copy(),
+        NSString::from_str(TOOLBAR_SAVE),
+    ];
+    NSArray::from_retained_slice(&items)
 }
 
 #[derive(Default)]
 pub(crate) struct TableIvars {
     owner: OnceCell<*const Delegate>,
+    replacing_cell: std::cell::Cell<bool>,
 }
 
 define_class!(
@@ -95,6 +145,14 @@ define_class!(
     pub(crate) struct EditableTableView;
 
     impl EditableTableView {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty_rect: NSRect) {
+            unsafe {
+                let _: () = msg_send![super(self), drawRect: dirty_rect];
+            }
+            self.draw_selection(dirty_rect);
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             if let Some(owner) = self.owner() {
@@ -125,10 +183,93 @@ define_class!(
                 let _: () = msg_send![super(self), keyDown: event];
             }
         }
+
+        #[unsafe(method(textView:doCommandBySelector:))]
+        fn editor_command(&self, editor: &NSTextView, command: Sel) -> bool {
+            self.owner().is_some_and(|owner| {
+                owner.table_editor_command(self, editor, command, self.ivars().replacing_cell.get())
+            })
+        }
+
+        #[unsafe(method(textDidEndEditing:))]
+        fn text_did_end_editing(&self, notification: &NSNotification) {
+            self.ivars().replacing_cell.set(false);
+            unsafe {
+                let _: () = msg_send![super(self), textDidEndEditing: notification];
+            }
+        }
+
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
+            self.owner()
+                .and_then(|owner| owner.table_context_menu(self, event))
+        }
     }
 );
 
 impl EditableTableView {
+    pub(crate) fn set_replacing_cell(&self, replacing: bool) {
+        self.ivars().replacing_cell.set(replacing);
+    }
+
+    fn draw_selection(&self, dirty_rect: NSRect) {
+        let Some(owner) = self.owner() else {
+            return;
+        };
+        let state = owner.ivars().state.borrow();
+        let selection = &state.selection;
+        let rows = self.rowsInRect(dirty_rect);
+        let columns = self.columnIndexesInRect(dirty_rect);
+        if columns.count() == 0 {
+            return;
+        }
+        let row_end = self.numberOfRows() as usize;
+        let column_end = self.numberOfColumns().saturating_sub(1) as usize;
+        let first_column = columns.firstIndex().max(1);
+        let last_column = columns.lastIndex().min(column_end);
+        let active = selection.active_cell();
+        let offset = state.header_row_count();
+
+        user_accent_color().setFill();
+        for row in rows.location..rows.location.saturating_add(rows.length).min(row_end) {
+            for index in first_column..=last_column {
+                let column = index - 1;
+                let grid_row = row + offset;
+                if !selection.contains_cell(grid_row, column) {
+                    continue;
+                }
+                let outline_cell = grid_row == active.row && column == active.column;
+                let frame = self.frameOfCellAtColumn_row(index as NSInteger, row as NSInteger);
+                let NSRect { origin, size } = frame;
+                let thickness = 2.0;
+                if outline_cell || row == 0 || !selection.contains_cell(grid_row - 1, column) {
+                    NSRectFill(NSRect::new(origin, NSSize::new(size.width, thickness)));
+                }
+                if outline_cell
+                    || row + 1 == row_end
+                    || !selection.contains_cell(grid_row + 1, column)
+                {
+                    NSRectFill(NSRect::new(
+                        NSPoint::new(origin.x, origin.y + size.height - thickness),
+                        NSSize::new(size.width, thickness),
+                    ));
+                }
+                if outline_cell || column == 0 || !selection.contains_cell(grid_row, column - 1) {
+                    NSRectFill(NSRect::new(origin, NSSize::new(thickness, size.height)));
+                }
+                if outline_cell
+                    || column + 1 == column_end
+                    || !selection.contains_cell(grid_row, column + 1)
+                {
+                    NSRectFill(NSRect::new(
+                        NSPoint::new(origin.x + size.width - thickness, origin.y),
+                        NSSize::new(thickness, size.height),
+                    ));
+                }
+            }
+        }
+    }
+
     pub(crate) fn init_with_frame(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TableIvars::default());
         unsafe { msg_send![super(this), initWithFrame: frame] }
@@ -139,6 +280,136 @@ impl EditableTableView {
     }
 
     pub(crate) fn owner(&self) -> Option<&Delegate> {
+        self.ivars()
+            .owner
+            .get()
+            .and_then(|owner| unsafe { owner.as_ref() })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HeaderIvars {
+    owner: OnceCell<*const Delegate>,
+}
+
+define_class!(
+    #[unsafe(super = NSTableHeaderView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HeaderIvars]
+    pub(crate) struct EditableHeaderView;
+
+    impl EditableHeaderView {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty_rect: NSRect) {
+            unsafe { let _: () = msg_send![super(self), drawRect: dirty_rect]; }
+            self.draw_selection(dirty_rect);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if let Some(owner) = self.owner() {
+                owner.finish_header_edit();
+                if !event.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Option) {
+                    let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                    let column = self.columnAtPoint(point);
+                    if column > 0 {
+                        let frame = self.headerRectOfColumn(column);
+                        let offset = point.x - frame.origin.x;
+                        if offset > 4.0
+                            && offset < frame.size.width - 4.0
+                            && owner.ivars().state.borrow().editable_header(column as usize - 1).is_some()
+                        {
+                            if let Some(table) = owner.ivars().table.get() {
+                                owner.table_mouse_down(table, event);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            unsafe {
+                let _: () = msg_send![super(self), mouseDown: event];
+            }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            if let Some(owner) = self.owner() {
+                if let Some(table) = owner.ivars().table.get() {
+                    owner.table_mouse_dragged(table, event);
+                }
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            if let Some(owner) = self.owner() {
+                owner.table_mouse_up();
+            }
+        }
+
+        #[unsafe(method_id(menuForEvent:))]
+        fn menu_for_event(&self, event: &NSEvent) -> Option<Retained<NSMenu>> {
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            let column = self.columnAtPoint(point);
+            self.owner().and_then(|owner| {
+                (column > 0)
+                    .then(|| column as usize - 1)
+                    .and_then(|column| owner.header_context_menu(column))
+            })
+        }
+    }
+);
+
+impl EditableHeaderView {
+    fn draw_selection(&self, dirty_rect: NSRect) {
+        let Some(owner) = self.owner() else {
+            return;
+        };
+        let state = owner.ivars().state.borrow();
+        if state.header_row_count() == 0 {
+            return;
+        }
+        let active = state.selection.active_cell();
+        let columns = state.grid_bounds().columns;
+        user_accent_color().setFill();
+        for column in 0..columns {
+            let frame = self.headerRectOfColumn((column + 1) as NSInteger);
+            if !objc2_foundation::NSIntersectsRect(frame, dirty_rect)
+                || !state.selection.contains_cell(0, column)
+            {
+                continue;
+            }
+            let outline = active.row == 0 && active.column == column;
+            let NSRect { origin, size } = frame;
+            let thickness = 2.0;
+            NSRectFill(NSRect::new(origin, NSSize::new(size.width, thickness)));
+            NSRectFill(NSRect::new(
+                NSPoint::new(origin.x, origin.y + size.height - thickness),
+                NSSize::new(size.width, thickness),
+            ));
+            if outline || column == 0 || !state.selection.contains_cell(0, column - 1) {
+                NSRectFill(NSRect::new(origin, NSSize::new(thickness, size.height)));
+            }
+            if outline || column + 1 == columns || !state.selection.contains_cell(0, column + 1) {
+                NSRectFill(NSRect::new(
+                    NSPoint::new(origin.x + size.width - thickness, origin.y),
+                    NSSize::new(thickness, size.height),
+                ));
+            }
+        }
+    }
+
+    fn init_with_frame(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(HeaderIvars::default());
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn set_owner(&self, owner: &Delegate) {
+        self.ivars().owner.set(owner as *const Delegate).ok();
+    }
+
+    fn owner(&self) -> Option<&Delegate> {
         self.ivars()
             .owner
             .get()
@@ -174,110 +445,62 @@ impl Delegate {
         let content = window
             .contentView()
             .expect("window must have a content view");
-        let toolbar = self.make_toolbar(mtm);
+        window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+        window.setToolbar(Some(&self.make_toolbar(mtm)));
         let status_bar = self.make_status_bar(mtm);
         let status_separator = self.make_status_separator(mtm);
         let status = self.make_status(mtm);
+        let clear_filters = self.make_clear_filters(mtm);
         let selection_status = self.make_selection_status(mtm);
         let scroll = self.make_table_area(mtm);
         let saving_overlay = self.make_saving_overlay(mtm);
-        content.addSubview(&toolbar);
         content.addSubview(&scroll);
         content.addSubview(&status_bar);
         content.addSubview(&status_separator);
         content.addSubview(&status);
+        content.addSubview(&clear_filters);
         content.addSubview(&selection_status);
         content.addSubview(&saving_overlay);
 
         window.center();
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
-        window.makeKeyAndOrderFront(None);
-
-        self.ivars().window.set(window).ok();
+        if let Some(table) = self.ivars().table.get() {
+            window.setInitialFirstResponder(Some(table));
+        }
+        self.ivars().window.set(window.clone()).ok();
         self.layout_main_views();
         self.rebuild_columns();
         self.refresh_table();
+        window.makeKeyAndOrderFront(None);
+        if let Some(table) = self.ivars().table.get() {
+            window.makeFirstResponder(Some(table));
+        }
     }
 
-    pub(crate) fn make_toolbar(&self, mtm: MainThreadMarker) -> Retained<NSView> {
-        let toolbar = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            NSRect::new(
-                NSPoint::new(0.0, 696.0),
-                NSSize::new(1120.0, TOOLBAR_HEIGHT),
-            ),
+    fn make_toolbar(&self, mtm: MainThreadMarker) -> Retained<NSToolbar> {
+        let toolbar = NSToolbar::initWithIdentifier(
+            NSToolbar::alloc(mtm),
+            &NSString::from_str("Editable Document Toolbar"),
         );
-        toolbar.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
-        );
-
-        let target = unsafe { any_ref(self) };
-        let controls = [
-            (
-                ToolbarIcon::Formatting,
-                "Format",
-                sel!(openFormatting:),
-                12.0,
-                112.0,
-            ),
-            (
-                ToolbarIcon::SortFilter,
-                "Sort/Filter",
-                sel!(openSortFilter:),
-                128.0,
-                108.0,
-            ),
-            (ToolbarIcon::Undo, "Undo", sel!(undoChange:), 248.0, 72.0),
-            (ToolbarIcon::Redo, "Redo", sel!(redoChange:), 324.0, 72.0),
-            (ToolbarIcon::Copy, "Copy", sel!(copySelection:), 408.0, 72.0),
-            (ToolbarIcon::Find, "Find", sel!(openFind:), 484.0, 72.0),
-            (ToolbarIcon::AddRow, "Add Row", sel!(addRow:), 560.0, 82.0),
-            (
-                ToolbarIcon::AddColumn,
-                "Add Col",
-                sel!(addColumn:),
-                646.0,
-                82.0,
-            ),
-            (
-                ToolbarIcon::DeleteSelection,
-                "Delete",
-                sel!(deleteSelection:),
-                732.0,
-                82.0,
-            ),
-            (ToolbarIcon::MoveRowUp, "Row Up", sel!(rowUp:), 826.0, 80.0),
-            (
-                ToolbarIcon::MoveRowDown,
-                "Row Down",
-                sel!(rowDown:),
-                910.0,
-                94.0,
-            ),
-            (
-                ToolbarIcon::MoveColumnLeft,
-                "Col Left",
-                sel!(columnLeft:),
-                1016.0,
-                84.0,
-            ),
-            (
-                ToolbarIcon::MoveColumnRight,
-                "Col Right",
-                sel!(columnRight:),
-                1104.0,
-                96.0,
-            ),
-            (ToolbarIcon::Save, "Save", sel!(saveDocument:), 1210.0, 62.0),
-        ];
-        for (icon, title, action, x, width) in controls {
-            toolbar.addSubview(&toolbar_button(
-                icon, title, target, action, mtm, x, 8.0, width,
-            ));
-        }
-
+        let delegate = ToolbarDelegate::alloc(mtm).set_ivars(self as *const Delegate);
+        let delegate: Retained<ToolbarDelegate> = unsafe { msg_send![super(delegate), init] };
+        toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        toolbar.setDisplayMode(NSToolbarDisplayMode::IconAndLabel);
+        self.ivars().toolbar_delegate.set(delegate).ok();
         self.ivars().toolbar.set(toolbar.clone()).ok();
         toolbar
+    }
+
+    pub(crate) fn toolbar_item_is_enabled(&self, item: &NSToolbarItem) -> bool {
+        if self.is_saving() {
+            return false;
+        }
+        let state = self.ivars().state.borrow();
+        match item.itemIdentifier().to_string().as_str() {
+            TOOLBAR_UNDO => state.can_undo(),
+            TOOLBAR_REDO => state.can_redo(),
+            _ => state.document.is_some(),
+        }
     }
 
     pub(crate) fn make_status_bar(&self, mtm: MainThreadMarker) -> Retained<NSBox> {
@@ -334,6 +557,25 @@ impl Delegate {
         status
     }
 
+    pub(crate) fn make_clear_filters(&self, mtm: MainThreadMarker) -> Retained<NSButton> {
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Clear Filters"),
+                Some(any_ref(self)),
+                Some(sel!(clearFilters:)),
+                mtm,
+            )
+        };
+        button.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+        button.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        button.setToolTip(Some(&NSString::from_str(
+            "Show all rows by removing every active filter",
+        )));
+        button.setHidden(true);
+        self.ivars().clear_filters.set(button.clone()).ok();
+        button
+    }
+
     pub(crate) fn make_selection_status(&self, mtm: MainThreadMarker) -> Retained<NSPopUpButton> {
         let status = NSPopUpButton::initWithFrame_pullsDown(
             NSPopUpButton::alloc(mtm),
@@ -379,6 +621,12 @@ impl Delegate {
         );
         table.setIntercellSpacing(NSSize::new(0.0, 0.0));
         table.setRowHeight(22.0);
+        let header = EditableHeaderView::init_with_frame(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1120.0, 22.0)),
+        );
+        header.set_owner(self);
+        table.setHeaderView(Some(&header));
         unsafe {
             table.setDataSource(Some(ProtocolObject::from_ref(self)));
             table.setDelegate(Some(ProtocolObject::from_ref(self)));
@@ -389,7 +637,7 @@ impl Delegate {
             NSScrollView::alloc(mtm),
             NSRect::new(
                 NSPoint::new(0.0, STATUS_HEIGHT),
-                NSSize::new(1120.0, 740.0 - TOOLBAR_HEIGHT - STATUS_HEIGHT),
+                NSSize::new(1120.0, 740.0 - STATUS_HEIGHT),
             ),
         );
         scroll.setAutoresizingMask(
@@ -450,6 +698,7 @@ impl Delegate {
         let Some(table) = self.ivars().table.get() else {
             return;
         };
+        self.capture_column_widths();
         let mtm = self.mtm();
         let columns = table.tableColumns();
         for idx in (0..columns.count()).rev() {
@@ -466,30 +715,88 @@ impl Delegate {
         row_column.setEditable(false);
         table.addTableColumn(&row_column);
 
-        let count = self
-            .ivars()
-            .state
-            .borrow()
-            .document
-            .as_ref()
-            .map(|doc| doc.column_count().min(MAX_VISIBLE_COLUMNS))
-            .unwrap_or(0);
+        let saved_widths = self.ivars().column_widths.borrow();
+        let state = self.ivars().state.borrow();
+        let Some(document) = state.document.as_ref() else {
+            self.ivars().column_ids.borrow_mut().clear();
+            return;
+        };
+        let count = state.grid_bounds().columns;
+        let mut column_ids = Vec::with_capacity(count);
         for column in 0..count {
+            let id = document.column_id(column);
+            column_ids.extend(id);
             let identifier = NSString::from_str(&format!("c:{column}"));
             let table_column =
                 NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &identifier);
-            table_column.setTitle(&NSString::from_str(
-                &self.ivars().state.borrow().column_title(column),
-            ));
-            table_column.setWidth(160.0);
-            table_column.setMinWidth(48.0);
+            let mut title = state
+                .editable_header(column)
+                .map_or_else(|| state.column_title(column), str::to_owned);
+            if state.is_column_filtered(column) {
+                title.push_str("  ▾");
+            }
+            table_column.setTitle(&NSString::from_str(&title));
+            let width = id
+                .and_then(|id| saved_widths.get(&id))
+                .copied()
+                .unwrap_or_else(|| suggested_column_width(document, column, &title));
+            table_column.setWidth(width);
+            table_column.setMinWidth(64.0);
+            table_column.setMaxWidth(720.0);
             table_column.setEditable(true);
             table.addTableColumn(&table_column);
         }
+        drop(state);
+        drop(saved_widths);
+        self.ivars().column_ids.replace(column_ids);
+    }
+
+    pub(crate) fn capture_column_widths(&self) {
+        let Some(table) = self.ivars().table.get() else {
+            return;
+        };
+        let ids = self.ivars().column_ids.borrow();
+        let mut widths = self.ivars().column_widths.borrow_mut();
+        let columns = table.tableColumns();
+        for index in 1..columns.count() {
+            let column = columns.objectAtIndex(index);
+            let identifier = column.identifier().to_string();
+            let visible = identifier
+                .strip_prefix("c:")
+                .and_then(|value| value.parse::<usize>().ok());
+            if let Some(id) = visible.and_then(|visible| ids.get(visible)).copied() {
+                widths.insert(id, column.width());
+            }
+        }
+    }
+
+    pub(crate) fn update_column_headers(&self) {
+        let Some(table) = self.ivars().table.get() else {
+            return;
+        };
+        let state = self.ivars().state.borrow();
+        for (index, table_column) in table.tableColumns().iter().enumerate().skip(1) {
+            let column = index - 1;
+            let mut title = state
+                .editable_header(column)
+                .map_or_else(|| state.column_title(column), str::to_owned);
+            if state.is_column_filtered(column) {
+                title.push_str("  ▾");
+            }
+            table_column.setTitle(&NSString::from_str(&title));
+        }
+        if let Some(header) = table.headerView() {
+            header.setNeedsDisplay(true);
+        }
+    }
+
+    pub(crate) fn rebase_column_widths(&self) {
+        self.capture_column_widths();
+        self.ivars().column_ids.borrow_mut().clear();
     }
 
     pub(crate) fn refresh_table(&self) {
-        self.recompute_find_matches(false);
+        self.refresh_find_matches();
         if let Some(table) = self.ivars().table.get() {
             table.reloadData();
         }
@@ -502,6 +809,12 @@ impl Delegate {
             status.setStringValue(&NSString::from_str(
                 &self.ivars().state.borrow().status_text(),
             ));
+        }
+        if let Some(clear_filters) = self.ivars().clear_filters.get() {
+            clear_filters.setHidden(self.ivars().state.borrow().active_filter_count() == 0);
+        }
+        if let Some(toolbar) = self.ivars().toolbar.get() {
+            toolbar.validateVisibleItems();
         }
         self.update_selection_stats_button();
         self.layout_status_labels();
@@ -553,24 +866,18 @@ impl Delegate {
         let frame = content.frame();
         let width = frame.size.width.max(0.0);
         let height = frame.size.height.max(0.0);
-        let toolbar_height = self.layout_toolbar(width);
-
-        if let Some(toolbar) = self.ivars().toolbar.get() {
-            toolbar.setFrame(NSRect::new(
-                NSPoint::new(0.0, (height - toolbar_height).max(0.0)),
-                NSSize::new(width, toolbar_height),
-            ));
-        }
+        let find_height = self.find_bar_height();
+        self.layout_find_bar(width, height);
 
         if let Some(scroll) = self.ivars().scroll.get() {
             scroll.setFrame(NSRect::new(
                 NSPoint::new(0.0, STATUS_HEIGHT),
-                NSSize::new(width, (height - STATUS_HEIGHT - toolbar_height).max(0.0)),
+                NSSize::new(width, (height - STATUS_HEIGHT - find_height).max(0.0)),
             ));
         }
 
         if let Some(overlay) = self.ivars().saving_overlay.get() {
-            let overlay_height = (height - STATUS_HEIGHT - toolbar_height).max(0.0);
+            let overlay_height = (height - STATUS_HEIGHT - find_height).max(0.0);
             overlay.setFrame(NSRect::new(
                 NSPoint::new(0.0, STATUS_HEIGHT),
                 NSSize::new(width, overlay_height),
@@ -614,16 +921,6 @@ impl Delegate {
         }
     }
 
-    pub(crate) fn layout_toolbar(&self, width: f64) -> f64 {
-        let Some(toolbar) = self.ivars().toolbar.get() else {
-            return TOOLBAR_HEIGHT;
-        };
-        let rows = toolbar_row_count(toolbar, width);
-        let height = toolbar_height_for_rows(rows);
-        layout_toolbar_buttons(toolbar, width, height);
-        height
-    }
-
     pub(crate) fn layout_status_labels(&self) {
         let Some(status_bar) = self.ivars().status_bar.get() else {
             return;
@@ -644,6 +941,20 @@ impl Delegate {
         } else {
             estimated_status_text_width(&stats_text).clamp(116.0, available)
         };
+        let clear_width = self
+            .ivars()
+            .clear_filters
+            .get()
+            .filter(|button| !button.isHidden())
+            .map(|_| 88.0)
+            .unwrap_or(0.0);
+
+        if let Some(clear_filters) = self.ivars().clear_filters.get() {
+            clear_filters.setFrame(NSRect::new(
+                NSPoint::new(STATUS_SIDE_PADDING, status_control_y()),
+                NSSize::new(clear_width, STATUS_CONTROL_HEIGHT),
+            ));
+        }
 
         if let Some(selection_status) = self.ivars().selection_status.get() {
             selection_status.setHidden(stats_text.is_empty());
@@ -657,14 +968,20 @@ impl Delegate {
         }
 
         if let Some(status) = self.ivars().status.get() {
-            let left_width = if stats_text.is_empty() {
-                available
+            let left_origin = STATUS_SIDE_PADDING + clear_width;
+            let clear_gap = if clear_width > 0.0 {
+                STATUS_LABEL_GAP
             } else {
-                (available - stats_width - STATUS_LABEL_GAP).max(0.0)
+                0.0
+            };
+            let left_width = if stats_text.is_empty() {
+                (available - clear_width - clear_gap).max(0.0)
+            } else {
+                (available - stats_width - STATUS_LABEL_GAP - clear_width - clear_gap).max(0.0)
             };
             status.setHidden(left_width < 32.0);
             status.setFrame(NSRect::new(
-                NSPoint::new(STATUS_SIDE_PADDING, status_label_y()),
+                NSPoint::new(left_origin + clear_gap, status_label_y()),
                 NSSize::new(left_width, STATUS_LABEL_HEIGHT),
             ));
         }
@@ -675,9 +992,15 @@ impl Delegate {
             return;
         };
         unsafe { table.deselectAll(None) };
-        let active = self.ivars().state.borrow().selection.active_cell();
-        if table.numberOfRows() > active.row as NSInteger {
-            table.scrollRowToVisible(active.row as NSInteger);
+        let state = self.ivars().state.borrow();
+        let active = state.selection.active_cell();
+        if let Some(row) = active.row.checked_sub(state.header_row_count()) {
+            if table.numberOfRows() > row as NSInteger {
+                table.scrollRowToVisible(row as NSInteger);
+            }
+        }
+        if let Some(header) = table.headerView() {
+            header.setNeedsDisplay(true);
         }
         let visible_column = active.column + 1;
         if table.numberOfColumns() > visible_column as NSInteger {
@@ -700,12 +1023,7 @@ impl Delegate {
             }
         }
         if let Some(toolbar) = self.ivars().toolbar.get() {
-            let subviews = toolbar.subviews();
-            for idx in 0..subviews.count() {
-                if let Some(control) = subviews.objectAtIndex(idx).downcast_ref::<NSControl>() {
-                    control.setEnabled(!saving);
-                }
-            }
+            toolbar.validateVisibleItems();
         }
         if let Some(table) = self.ivars().table.get() {
             table.setAllowsColumnReordering(!saving);
@@ -716,8 +1034,6 @@ impl Delegate {
 pub(crate) fn apply_table_cell_style(
     cell: &NSTextFieldCell,
     visible_column: Option<VisibleColumn>,
-    selected: bool,
-    active: bool,
     find_match: bool,
     find_active: bool,
 ) {
@@ -726,10 +1042,6 @@ pub(crate) fn apply_table_cell_style(
     if find_active {
         cell.setDrawsBackground(true);
         cell.setBackgroundColor(Some(&find_active_background()));
-        cell.setTextColor(Some(&NSColor::labelColor()));
-    } else if selected {
-        cell.setDrawsBackground(true);
-        cell.setBackgroundColor(Some(&selection_background(active)));
         cell.setTextColor(Some(&NSColor::labelColor()));
     } else if find_match {
         cell.setDrawsBackground(true);
@@ -747,10 +1059,6 @@ pub(crate) fn apply_table_cell_style(
 
 pub(crate) fn table_data_font() -> Retained<NSFont> {
     NSFont::userFixedPitchFontOfSize(13.0).unwrap_or_else(|| NSFont::systemFontOfSize(13.0))
-}
-
-pub(crate) fn selection_background(active: bool) -> Retained<NSColor> {
-    user_accent_color().colorWithAlphaComponent(if active { 0.34 } else { 0.22 })
 }
 
 pub(crate) fn find_match_background() -> Retained<NSColor> {
@@ -789,92 +1097,19 @@ pub(crate) fn visible_column_from_table_column(
         .map(VisibleColumn::Data)
 }
 
-pub(crate) fn toolbar_button(
-    icon: ToolbarIcon,
-    title: &str,
-    target: &AnyObject,
-    action: objc2::runtime::Sel,
-    mtm: MainThreadMarker,
-    x: f64,
-    y: f64,
-    width: f64,
-) -> Retained<NSButton> {
-    let button = button(title, target, action, mtm, x, y, width);
-    button.setFrame(NSRect::new(
-        NSPoint::new(x, y),
-        NSSize::new(width, TOOLBAR_BUTTON_HEIGHT),
-    ));
-    button.setBezelStyle(NSBezelStyle::Toolbar);
-    button.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-    button.setImagePosition(NSCellImagePosition::ImageLeading);
-    button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-    button.setImageHugsTitle(true);
-    button.setToolTip(Some(&NSString::from_str(icon.accessibility_label())));
-
-    let description = NSString::from_str(icon.accessibility_label());
-    for symbol in icon.symbols() {
-        if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str(symbol),
-            Some(&description),
-        ) {
-            image.setTemplate(true);
-            button.setImage(Some(&image));
-            break;
-        }
-    }
-
-    button
-}
-
-pub(crate) fn toolbar_row_count(toolbar: &NSView, width: f64) -> usize {
-    let subviews = toolbar.subviews();
-    if subviews.count() == 0 {
-        return 1;
-    }
-
-    let mut rows = 1;
-    let mut x = TOOLBAR_HORIZONTAL_PADDING;
-    let max_x = (width - TOOLBAR_HORIZONTAL_PADDING).max(TOOLBAR_HORIZONTAL_PADDING);
-    for idx in 0..subviews.count() {
-        let view = subviews.objectAtIndex(idx);
-        let view_width = view.frame().size.width;
-        if idx > 0 && x + view_width > max_x {
-            rows += 1;
-            x = TOOLBAR_HORIZONTAL_PADDING;
-        }
-        x += view_width + TOOLBAR_BUTTON_GAP;
-    }
-    rows
-}
-
-pub(crate) fn toolbar_height_for_rows(rows: usize) -> f64 {
-    TOOLBAR_VERTICAL_PADDING * 2.0
-        + rows as f64 * TOOLBAR_BUTTON_HEIGHT
-        + rows.saturating_sub(1) as f64 * TOOLBAR_ROW_GAP
-}
-
-pub(crate) fn layout_toolbar_buttons(toolbar: &NSView, width: f64, height: f64) {
-    let subviews = toolbar.subviews();
-    let mut x = TOOLBAR_HORIZONTAL_PADDING;
-    let mut y = height - TOOLBAR_VERTICAL_PADDING - TOOLBAR_BUTTON_HEIGHT;
-    let max_x = (width - TOOLBAR_HORIZONTAL_PADDING).max(TOOLBAR_HORIZONTAL_PADDING);
-    for idx in 0..subviews.count() {
-        let view = subviews.objectAtIndex(idx);
-        let view_width = view.frame().size.width;
-        if idx > 0 && x + view_width > max_x {
-            x = TOOLBAR_HORIZONTAL_PADDING;
-            y -= TOOLBAR_BUTTON_HEIGHT + TOOLBAR_ROW_GAP;
-        }
-        view.setFrame(NSRect::new(
-            NSPoint::new(x, y.max(TOOLBAR_VERTICAL_PADDING)),
-            NSSize::new(view_width, TOOLBAR_BUTTON_HEIGHT),
-        ));
-        x += view_width + TOOLBAR_BUTTON_GAP;
-    }
-}
-
 pub(crate) fn estimated_status_text_width(text: &str) -> f64 {
     (text.chars().count() as f64 * 6.2 + 16.0).ceil()
+}
+
+fn suggested_column_width(document: &CsvDocument, column: usize, title: &str) -> f64 {
+    let max_characters =
+        (0..document.row_count().min(80)).fold(title.chars().count(), |max, row| {
+            document
+                .cell(row, column)
+                .map(|value| max.max(value.chars().count()))
+                .unwrap_or(max)
+        });
+    (max_characters as f64 * 7.8 + 30.0).clamp(88.0, 360.0)
 }
 
 pub(crate) fn status_label_y() -> f64 {

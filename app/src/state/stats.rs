@@ -1,7 +1,7 @@
 //! Selection statistics: the metrics shown in the status bar's selection
 //! popup (counts, distinct, and numeric aggregates).
 
-use super::EditableState;
+use super::{grid_value, header_row_count, selection_bounds, EditableState};
 use crate::selection::Selection;
 
 // Above this many cells, skip full stats computation to keep the main thread responsive.
@@ -55,84 +55,46 @@ impl EditableState {
             return Vec::new();
         };
         let mut values = Vec::new();
-        let row_count = doc.row_count();
+        let row_count = doc.row_count() + header_row_count(doc);
         let column_count = doc.column_count();
         if row_count == 0 || column_count == 0 {
             return Vec::new();
         }
 
         // Compute cell count cheaply (no file reads) before deciding whether to iterate.
-        let cell_count: usize = match &self.selection {
-            Selection::Cells { cells, .. } => cells.len(),
-            Selection::Cell(rect) => {
-                let (top, left, bottom, right) = rect.bounds();
-                (bottom.min(row_count - 1).saturating_sub(top) + 1)
-                    .saturating_mul(right.min(column_count - 1).saturating_sub(left) + 1)
+        if let Selection::Cells { cells, .. } = &self.selection {
+            let cells = cells
+                .iter()
+                .filter(|cell| cell.row < row_count && cell.column < column_count);
+            if let Some(total) = oversized_selection_total(cells.clone().count()) {
+                return vec![total];
             }
-            Selection::Row { anchor, focus } => {
-                let top = (*anchor).min(*focus);
-                let bottom = (*anchor).max(*focus).min(row_count - 1);
-                (bottom.saturating_sub(top) + 1).saturating_mul(column_count)
+            for cell in cells {
+                values.push(grid_value(doc, cell.row, cell.column).unwrap_or_default());
             }
-            Selection::Column { anchor, focus } => {
-                let left = (*anchor).min(*focus);
-                let right = (*anchor).max(*focus).min(column_count - 1);
-                row_count.saturating_mul(right.saturating_sub(left) + 1)
+        } else if let Some((top, left, bottom, right)) =
+            selection_bounds(&self.selection, row_count, column_count)
+        {
+            let cell_count = (bottom - top + 1).saturating_mul(right - left + 1);
+            if let Some(total) = oversized_selection_total(cell_count) {
+                return vec![total];
             }
-            Selection::All => row_count.saturating_mul(column_count),
-        };
-        if cell_count > STATS_CELL_LIMIT {
-            return vec![SelectionStat {
-                metric: SelectionMetric::Total,
-                value: cell_count.to_string(),
-            }];
-        }
-
-        match &self.selection {
-            Selection::Cells { cells, .. } => {
-                for cell in cells {
-                    if cell.row < row_count && cell.column < column_count {
-                        values.push(doc.cell(cell.row, cell.column).unwrap_or_default());
-                    }
-                }
-            }
-            Selection::Cell(rect) => {
-                let (top, left, bottom, right) = rect.bounds();
-                for row in top..=bottom.min(row_count - 1) {
-                    for column in left..=right.min(column_count - 1) {
-                        values.push(doc.cell(row, column).unwrap_or_default());
-                    }
-                }
-            }
-            Selection::Row { anchor, focus } => {
-                let top = (*anchor).min(*focus);
-                let bottom = (*anchor).max(*focus).min(row_count - 1);
-                for row in top..=bottom {
-                    for column in 0..column_count {
-                        values.push(doc.cell(row, column).unwrap_or_default());
-                    }
-                }
-            }
-            Selection::Column { anchor, focus } => {
-                let left = (*anchor).min(*focus);
-                let right = (*anchor).max(*focus).min(column_count - 1);
-                for row in 0..row_count {
-                    for column in left..=right {
-                        values.push(doc.cell(row, column).unwrap_or_default());
-                    }
-                }
-            }
-            Selection::All => {
-                for row in 0..row_count {
-                    for column in 0..column_count {
-                        values.push(doc.cell(row, column).unwrap_or_default());
-                    }
+            for row in top..=bottom {
+                for column in left..=right {
+                    values.push(grid_value(doc, row, column).unwrap_or_default());
                 }
             }
         }
 
         compute_stats(values)
     }
+}
+
+fn oversized_selection_total(cell_count: usize) -> Option<SelectionStat> {
+    (cell_count > STATS_CELL_LIMIT).then(|| SelectionStat {
+        metric: SelectionMetric::Total,
+        value: cell_count.to_string(),
+    })
 }
 
 fn compute_stats(values: Vec<String>) -> Vec<SelectionStat> {
