@@ -92,7 +92,16 @@ define_class!(
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             let action = item.action();
-            if action == Some(sel!(menuUndoChange:)) || action == Some(sel!(menuRedoChange:)) {
+            if action == Some(sel!(checkForUpdates:)) {
+                let checking = self.manual_update_check_pending();
+                let title = if checking {
+                    "Checking for Updates…"
+                } else {
+                    "Check for Updates…"
+                };
+                item.setTitle(&NSString::from_str(title));
+                !checking
+            } else if action == Some(sel!(menuUndoChange:)) || action == Some(sel!(menuRedoChange:)) {
                 if self.text_view_is_first_responder() {
                     true
                 } else {
@@ -143,6 +152,7 @@ define_class!(
             app.activateIgnoringOtherApps(true);
             disable_window_restoration();
             self.install_main_menu(&app);
+            self.start_automatic_update_checks();
 
             if let Some(path) = launch_path_arg() {
                 let result = {
@@ -162,6 +172,11 @@ define_class!(
             } else if launch_is_default_launch(notification) {
                 self.present_welcome_window();
             }
+        }
+
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn did_become_active(&self, _notification: &NSNotification) {
+            self.schedule_update_alert();
         }
 
         #[unsafe(method(applicationShouldOpenUntitledFile:))]
@@ -488,6 +503,21 @@ define_class!(
     }
 
     impl Delegate {
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _sender: &AnyObject) {
+            self.request_update_check(true);
+        }
+
+        #[unsafe(method(checkForUpdatesAutomatically:))]
+        fn check_for_updates_automatically(&self, _timer: &NSTimer) {
+            self.request_update_check(false);
+        }
+
+        #[unsafe(method(presentUpdateAlert:))]
+        fn present_update_alert_action(&self, _sender: Option<&AnyObject>) {
+            self.present_update_alert();
+        }
+
         #[unsafe(method(menuOpenDocument:))]
         fn menu_open_document(&self, _sender: &AnyObject) {
             if let Some(path) = choose_startup_file(self.mtm()) {

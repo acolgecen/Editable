@@ -31,6 +31,8 @@ Excel for large CSV editing.
 - Add, delete, move, and edit rows and columns.
 - Toggle header-row handling and skip leading rows before loading table data.
 - Detect common CSV dialects and delimiters.
+- Check for new releases at launch and daily while Editable is open. To check
+  any time, choose **Editable → Check for Updates…**.
 
 ## Built For Large CSV Files
 

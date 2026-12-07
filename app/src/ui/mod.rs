@@ -22,6 +22,7 @@ mod find;
 mod header_edit;
 mod input;
 mod panels;
+mod updates;
 mod views;
 mod widgets;
 
@@ -87,6 +88,7 @@ pub(crate) struct AppDelegateIvars {
     formatting_panel: RefCell<Option<FormattingPanel>>,
     find_bar: OnceCell<find::FindBar>,
     find_state: RefCell<find::FindState>,
+    update_state: RefCell<updates::UpdateState>,
     header_edit: RefCell<Option<header_edit::HeaderEdit>>,
     drag_selection: RefCell<Option<DragSelection>>,
     is_saving: RefCell<bool>,
