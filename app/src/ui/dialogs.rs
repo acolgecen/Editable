@@ -181,6 +181,14 @@ impl Delegate {
             NSEventModifierFlags::empty(),
             mtm,
         ));
+        app_menu.addItem(&menu_item(
+            "Check for Updates…",
+            delegate_target,
+            Some(sel!(checkForUpdates:)),
+            "",
+            NSEventModifierFlags::empty(),
+            mtm,
+        ));
         add_separator(&app_menu, mtm);
         app_menu.addItem(&menu_item(
             "Hide Editable",

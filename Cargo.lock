@@ -66,21 +66,25 @@ dependencies = [
 
 [[package]]
 name = "editable"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
+ "block2",
+ "dispatch2",
  "editable-csv-core",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "semver",
+ "serde_json",
 ]
 
 [[package]]
 name = "editable-build-tools"
-version = "1.1.0"
+version = "1.2.0"
 
 [[package]]
 name = "editable-csv-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "memmap2",
  "rayon",
